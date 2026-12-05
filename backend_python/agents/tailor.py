@@ -15,6 +15,10 @@ from .pdf_utils import extract_pdf_text_from_url, extract_pdf_text_from_bytes
 import os
 import random
 import re
+import shutil
+import subprocess
+import tempfile
+import threading
 import time
 from urllib.parse import urlparse
 from pathlib import Path
@@ -1163,41 +1167,89 @@ def render_one_page(static_profile, tj, template: int = 0, has_experience: bool 
 # ╰───────────────────────────────────────────────────────────────╯
 
 # ╭── LaTeX handling ─────────────────────────────────────────────╮
-ENGINES = [
-    ("ytotech", "https://latex.ytotech.com/builds/sync", "orig"),
-    ("latexonline", "https://latexonline.cc/compile", "orig"),
-    ("api.online", "https://api.latexonline.cc/compile", "orig"),
-    ("texlive", "https://texlive.net/run", "texlive"),
-    ("codecogs", "https://latex.codecogs.com/pdf.download", "direct")
-]
-def compile_tex(tex: str) -> bytes | None:
-    for name, url, m in ENGINES:
-        try:
-            log.info("Enhanced Tailor agent")
-            log.info("Trying %s...", name)  # Show which endpoint we're trying
-            if m == "orig":
-                r = requests.post(url, files={"texfile": ("main.tex", tex)}, data={"command": "pdflatex"}, timeout=120)
-            elif m == "texlive":
-                r = requests.post(url, files={"file": ("m.tex", tex)}, data={"format": "pdf", "engine": "pdflatex"}, timeout=120)
-            else:
-                r = requests.post(url, data=tex, headers={"Content-Type": "application/x-latex"}, timeout=120)
+_PDFLATEX_SEMAPHORE = threading.Semaphore(max(1, int(os.getenv("PDFLATEX_MAX_CONCURRENCY") or "2")))
 
-            # Show HTTP status for all responses
+# Keep ytotech only as a remote fallback (e.g. local dev without TeX installed).
+ENGINES = [
+    ("ytotech", "https://latex.ytotech.com/builds/sync"),
+]
+
+
+def _compile_with_local_pdflatex(tex: str, timeout_s: int = 30) -> bytes | None:
+    """Compile a LaTeX string to PDF bytes via local pdflatex inside an ephemeral tmpdir."""
+    pdflatex_bin = shutil.which("pdflatex")
+    if not pdflatex_bin:
+        return None
+
+    with _PDFLATEX_SEMAPHORE:
+        try:
+            with tempfile.TemporaryDirectory(prefix="devhire_tex_") as tmpdir:
+                tmp_path = Path(tmpdir)
+                tex_file = tmp_path / "main.tex"
+                tex_file.write_text(tex, encoding="utf-8")
+
+                proc = subprocess.run(
+                    [
+                        pdflatex_bin,
+                        "-interaction=nonstopmode",
+                        "-halt-on-error",
+                        "-no-shell-escape",
+                        "main.tex",
+                    ],
+                    cwd=tmpdir,
+                    capture_output=True,
+                    text=True,
+                    errors="replace",
+                    timeout=timeout_s,
+                )
+
+                pdf_file = tmp_path / "main.pdf"
+                if proc.returncode == 0 and pdf_file.is_file():
+                    pdf_bytes = pdf_file.read_bytes()
+                    if pdf_bytes.startswith(b"%PDF"):
+                        log.info("✅ Compiled successfully via local pdflatex")
+                        return pdf_bytes
+
+                tail = (proc.stdout or proc.stderr or "").strip()[-300:]
+                log.warning("❌ local pdflatex failed (rc=%d): %s", proc.returncode, tail)
+        except subprocess.TimeoutExpired:
+            log.error("❌ local pdflatex timed out after %ds", timeout_s)
+        except Exception as e:
+            log.error("❌ local pdflatex unexpected error: %s", e)
+    return None
+
+
+def compile_tex(tex: str) -> bytes | None:
+    """Compile LaTeX source to PDF bytes, preferring local pdflatex before remote fallback."""
+    local_pdf = _compile_with_local_pdflatex(tex)
+    if local_pdf:
+        return local_pdf
+
+    for name, url in ENGINES:
+        try:
+            log.info("Trying %s...", name)
+            r = requests.post(
+                url,
+                files={"texfile": ("main.tex", tex)},
+                data={"command": "pdflatex"},
+                timeout=60,
+            )
             log.info("%s returned HTTP %d", name, r.status_code)
 
             if 200 <= r.status_code < 300 and r.content.startswith(b"%PDF"):
                 log.info("✅ Compiled successfully via %s", name)
                 return r.content
+
+            if r.status_code == 429:
+                log.warning("❌ %s: Rate-limited (HTTP 429); skipping remote compile", name)
+            elif not r.content.startswith(b"%PDF"):
+                log.warning("❌ %s: Not a valid PDF response", name)
+                try:
+                    log.warning("Response preview: %s", r.text[:200])
+                except Exception:
+                    log.warning("Response preview: <binary or decode error>")
             else:
-                # Show WHY it failed
-                if not r.content.startswith(b"%PDF"):
-                    log.warning("❌ %s: Not a valid PDF response", name)
-                    try:
-                        log.warning("Response preview: %s", r.text[:200])
-                    except Exception:
-                        log.warning("Response preview: <binary or decode error>")
-                else:
-                    log.warning("❌ %s: HTTP error %d", name, r.status_code)
+                log.warning("❌ %s: HTTP error %d", name, r.status_code)
 
         except requests.exceptions.Timeout:
             log.error("❌ %s: Request timed out", name)
@@ -1212,7 +1264,14 @@ def compile_tex(tex: str) -> bytes | None:
 # ╰───────────────────────────────────────────────────────────────╯
 
 # ╭── Batch processor ────────────────────────────────────────────╮
-def process_batch(resume_url: str | None = None, jobs: List[Dict[str, str]] | None = None, user_data: str | None = None, template: int | None = 0, facts: "ResumeFacts | None" = None) -> List[Dict[str, Any]]:
+def process_batch(
+    resume_url: str | None = None,
+    jobs: List[Dict[str, str]] | None = None,
+    user_data: str | None = None,
+    template: int | None = 0,
+    facts: "ResumeFacts | None" = None,
+    cancel_event: Optional[threading.Event] = None,
+) -> List[Dict[str, Any]]:
     global _TEMPLATE
     t_val = template if (template is not None and isinstance(template, int)) else 0
     log.info("template from request - %d ", t_val)
@@ -1258,6 +1317,9 @@ def process_batch(resume_url: str | None = None, jobs: List[Dict[str, str]] | No
         gemini_ans = "NO_CHANGES_NEEDED"
     out = []
     for i, job in enumerate(jobs):
+        if cancel_event and cancel_event.is_set():
+            log.info("Tailoring cancelled at job %d/%d", i, len(jobs))
+            break
         try:
             pdf = b""
             if gemini_ans == "NO_CHANGES_NEEDED":
@@ -1274,17 +1336,18 @@ def process_batch(resume_url: str | None = None, jobs: List[Dict[str, str]] | No
                 else:
                     # Render + compile + GUARANTEE one page (trim least-relevant project
                     # content and recompile on overflow).
-                    pdf = render_one_page(gemini_ans.static_profile, tj, template, has_experience=bool(tj.experience))
+                    pdf = render_one_page(gemini_ans.static_profile, tj, t_val, has_experience=bool(tj.experience))
                 if not pdf:
                     if original_pdf:
                         pdf = original_pdf
                     else:
+                        pdf = b""
                         log.warning("Failed to generate PDF")
                     log.warning("Job %d: fallback to original PDF", i)
                     if not fallback_message:
                         fallback_message = "Couldn't tailor this role. Loaded your original resume."
 
-            is_fb = bool(gemini_ans == "NO_CHANGES_NEEDED" or (original_pdf and pdf == original_pdf))
+            is_fb = bool(not pdf or gemini_ans == "NO_CHANGES_NEEDED" or (original_pdf and pdf == original_pdf))
             out.append({
                 "job_url": job["job_url"],
                 "resume_binary": base64.b64encode(pdf).decode(),

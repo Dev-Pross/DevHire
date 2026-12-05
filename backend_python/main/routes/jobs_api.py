@@ -211,8 +211,9 @@ def _resolve_user(user_id: str) -> Optional[Dict[str, Any]]:
     """Safely find a user in DB by email or UUID without triggering Postgres UUID syntax errors."""
     if not supabase:
         return None
+    cols = 'id, tier, "isConnected", user_data, daily_apply_count, daily_apply_date'
     try:
-        user_res = supabase.table("User").select("id, tier, \"isConnected\", user_data").eq("email", user_id).execute()
+        user_res = supabase.table("User").select(cols).eq("email", user_id).execute()
         if user_res.data:
             return user_res.data[0]
     except Exception:
@@ -220,13 +221,38 @@ def _resolve_user(user_id: str) -> Optional[Dict[str, Any]]:
 
     try:
         uuid.UUID(str(user_id))
-        user_res = supabase.table("User").select("id, tier, \"isConnected\", user_data").eq("id", user_id).execute()
+        user_res = supabase.table("User").select(cols).eq("id", user_id).execute()
         if user_res.data:
             return user_res.data[0]
     except (ValueError, TypeError, Exception):
         pass
 
     return None
+
+
+def _check_and_trim_daily_apply_quota(user_row: Dict[str, Any], input_data: Dict[str, Any]) -> None:
+    """Block new apply workers when daily limit is exhausted and cap queued jobs to remaining + buffer."""
+    max_limit = int(os.getenv("MAX_DAILY_APPLICATIONS") or "40")
+    if supabase:
+        try:
+            cfg = supabase.table("SystemConfig").select("value").eq("key", "MAX_DAILY_APPLY_LIMIT").execute()
+            if cfg.data and cfg.data[0].get("value"):
+                max_limit = int(cfg.data[0]["value"])
+        except Exception:
+            pass
+
+    today_utc = datetime.now(timezone.utc).date().isoformat()
+    db_count = int(user_row.get("daily_apply_count") or 0) if user_row.get("daily_apply_date") == today_utc else 0
+    remaining_quota = max(0, max_limit - db_count)
+    if remaining_quota <= 0:
+        raise HTTPException(
+            status_code=429,
+            detail=f"Daily Easy Apply limit of {max_limit} reached. Please try again tomorrow."
+        )
+
+    jobs_list = input_data.get("jobs")
+    if isinstance(jobs_list, list) and len(jobs_list) > remaining_quota + 10:
+        input_data["jobs"] = jobs_list[:remaining_quota + 10]
 
 
 @router.get("/active")
@@ -300,6 +326,7 @@ async def start_job(req: JobStartRequest, background_tasks: BackgroundTasks):
                 status_code=400,
                 detail="Please complete your Application Preferences in your Profile before applying to jobs."
             )
+        _check_and_trim_daily_apply_quota(user_row, req.input_data)
     
     internal_user_id = str(user_row["id"])
     tier = str(user_row.get("tier", "FREE"))

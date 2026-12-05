@@ -8,8 +8,7 @@ LinkedIn Easy-Apply AUTO-APPLIER - ENHANCED VERSION
 • Improved Easy Apply button detection
 """
 
-import asyncio, json, logging, base64, mimetypes, re, os
-import asyncio, json, logging, base64, mimetypes, re, os, random, math
+import asyncio, json, logging, base64, mimetypes, re, os, random, math, threading
 from pathlib import Path
 import pymupdf as fitz
 from agents.pdf_utils import extract_pdf_text_from_url
@@ -891,12 +890,15 @@ class EasyApplyAgent:
         q = question_text.lower()
         comp = self.app_prefs.get("compensation", {})
         
-        is_salary_q = any(w in q for w in [
-            "salary", "ctc", "compensation", "package", "pay", "wage",
+        is_package_word = "package" in q and not any(
+            non_sal in q for non_sal in ("release-package", "release package", "software package", "code package", "npm package", "python package")
+        )
+        is_salary_q = is_package_word or any(w in q for w in [
+            "salary", "ctc", "compensation", "pay", "wage",
             "remuneration", "fixed component", "annual base", "ectc"
         ])
         
-        if not is_salary_q:
+        if not is_salary_q or field_type == "radio":
             return None
 
         is_current = any(w in q for w in ["current", "present", "existing", "currently drawing"])
@@ -960,10 +962,16 @@ class EasyApplyAgent:
     def _get_availability_answer(self, question_text: str, field_type: str = "text") -> str | None:
         """Notice period and availability from application preferences"""
         q = question_text.lower()
+        # Motivational/open-ended essay questions ("Why are you interested in joining...") are not notice-period queries
+        if any(m in q for m in ("why do you", "why are you", "why would you", "interested in join", "excite", "motivat")):
+            return None
         is_avail_q = any(w in q for w in [
-            "notice", "notice period", "joining", "join", "joiner", "immediate",
-            "available", "availability",
-            "when can you join", "start date", "how soon", "takes to join",
+            "notice", "notice period", "joining date", "date of joining",
+            "expected joining", "earliest joining", "joining within", "joiner",
+            "immediate", "available", "availability",
+            "when can you join", "can you join", "available to join", "able to join",
+            "ready to join", "join immediately", "join within",
+            "start date", "how soon", "takes to join",
             "take you to join", "how long", "joining timeline", "earliest start",
             "time to join", "earliest join", "days to start", "days notice",
             "weeks notice", "months notice"
@@ -995,6 +1003,13 @@ class EasyApplyAgent:
         if any(w in q for w in ["immediate joiner", "join immediately", "start immediately", "available immediately"]):
             return "Yes" if days == 0 else "No"
 
+        # Calendar date-picker dropdowns (e.g. Education/Experience Start/End Month/Year)
+        # must never be treated as job-joining availability questions.
+        if any(tok in q for tok in ("- month", "- year", "end date", "graduation date")) or q.strip() in (
+            "month", "year", "start month", "start year", "end month", "end year"
+        ):
+            return None
+
         # Specific date question
         if any(w in q for w in ["start date", "earliest start date", "date can you start", "date you can start", "which date"]):
             if earliest_date:
@@ -1002,8 +1017,8 @@ class EasyApplyAgent:
             from datetime import date, timedelta
             return (date.today() + timedelta(days=days)).isoformat()
 
-        # Numeric or days/weeks/months question
-        if field_type == "number" or any(x in q for x in ["days", "weeks", "months", "how many", "number"]):
+        # Numeric or days/weeks/months question (skip for binary radio buttons so Groq evaluates "within N days?")
+        if field_type != "radio" and (field_type == "number" or any(x in q for x in ["days", "weeks", "months", "how many", "number"])):
             if "month" in q:
                 months = round(days / 30)
                 return str(max(1 if days > 0 else 0, months))
@@ -1011,6 +1026,11 @@ class EasyApplyAgent:
                 weeks = round(days / 7)
                 return str(max(1 if days > 0 else 0, weeks))
             return str(days)
+
+        # Binary capability / deadline questions framed as radio ("Can you join ... within 30 days?")
+        # should go to Groq with candidate location/notice_period/work_style rather than returning "Immediate".
+        if field_type == "radio" and any(k in q for k in ("within ", "can you", "able to", "if selected", "on-site", "onsite")):
+            return None
 
         # Radio or select dropdown
         if days == 0:
@@ -1082,10 +1102,15 @@ class EasyApplyAgent:
             modes = style.get("preferred_work_modes", ["remote", "hybrid", "onsite"])
             return "Yes" if "hybrid" in modes else "No"
 
-        # Onsite / in-office
-        if any(w in q for w in ["onsite", "in-person", "in office", "office location"]):
+        # Onsite / in-office (normalize hyphenated "on-site"; if onsite allowed, defer city/deadline radios to Groq)
+        q_work = q.replace("on-site", "onsite").replace("on site", "onsite")
+        if any(w in q_work for w in ["onsite", "in-person", "in office", "office location"]):
             modes = style.get("preferred_work_modes", ["remote", "hybrid", "onsite"])
-            return "Yes" if "onsite" in modes else "No"
+            if "onsite" not in modes:
+                return "No"
+            if field_type == "radio" and any(ctx in q_work for ctx in ("walk in", "walk-in", "commut", "within ", "location", "role in ", "relocat")):
+                return None
+            return "Yes"
 
         # Preferred locations
         if any(w in q for w in ["preferred location", "desired location", "preferred cities", "target location"]):
@@ -1151,10 +1176,39 @@ class EasyApplyAgent:
         return None
 
     # ───────────────────────────────────────────────────────
-    def _get_smart_answer(self, question_text: str, field_type: str = "text") -> str:
-        """Smart answering with technology-specific experience and location handling"""
+    _RADIO_SAFE_VALUES = {
+        "yes", "no", "prefer not to say", "i do not wish to answer",
+        "male", "female", "non-binary",
+        "immediate", "15 days", "30 days", "60 days", "90 days",
+    }
+
+    @classmethod
+    def _is_radio_safe_answer(cls, ans: str) -> bool:
+        low = str(ans).strip().lower()
+        if not low:
+            return False
+        if low in cls._RADIO_SAFE_VALUES:
+            return True
+        # Reject pure numbers, URLs, postal codes, or city/country leaks so Scout Mode routes them to Groq.
+        if low.startswith("http") or re.fullmatch(r"\d+(\.\d+)?", low):
+            return False
+        return False
+
+    def _get_smart_answer(self, question_text: str, field_type: str = "text") -> str | None:
+        """Smart answering with field-type safety so radio inputs only receive valid choice answers."""
         q = question_text.lower()
-        print(f"Question : '{q}'")
+        log.debug(f"Question : '{q}' (type={field_type})")
+
+        ans = self._evaluate_smart_answer(question_text, field_type)
+        if ans is None:
+            return None
+        if field_type == "radio" and not self._is_radio_safe_answer(ans):
+            return None
+        return ans
+
+    def _evaluate_smart_answer(self, question_text: str, field_type: str = "text") -> str | None:
+        """Evaluate rule-based answers from user application preferences and profile defaults."""
+        q = question_text.lower()
 
         # ── 1. Work Authorization & Sponsorship ──
         auth_ans = self._get_work_auth_answer(question_text, field_type)
@@ -1340,36 +1394,82 @@ class EasyApplyAgent:
 
     # ───────────────────────────────────────────────────────
     async def _get_question_text(self, element) -> str:
-        """Extract question text from element"""
+        """Extract clean question text from element, keeping grouped date dropdowns distinct."""
         try:
+            tag_name = ""
+            placeholder_opt = ""
+            try:
+                meta = await element.evaluate("""el => {
+                    const tag = (el.tagName || '').toUpperCase();
+                    let firstOpt = '';
+                    if (tag === 'SELECT' && el.options && el.options.length > 0) {
+                        firstOpt = (el.options[0].text || '').trim();
+                    }
+                    return { tag, firstOpt };
+                }""")
+                tag_name = meta.get("tag", "")
+                placeholder_opt = meta.get("firstOpt", "")
+            except Exception:
+                pass
+
             methods = [
                 lambda: element.get_attribute("aria-label"),
+                lambda: self._get_aria_labelledby_text(element),
                 lambda: element.get_attribute("placeholder"),
                 lambda: self._get_label_text(element),
                 lambda: self._get_legend_or_fieldset_text(element),
                 lambda: self._get_parent_text(element)
             ]
 
+            extracted = ""
             for method in methods:
                 try:
                     text = await method()
                     if text and text.strip():
-                        return text.strip()
-                except:
+                        extracted = text.strip()
+                        break
+                except Exception:
                     continue
+
+            if extracted:
+                if tag_name == "SELECT":
+                    opt_low = placeholder_opt.lower()
+                    ext_low = extracted.lower()
+                    is_generic_part = ext_low in ("month", "year", "day")
+                    is_group_only = ext_low in ("start date", "end date", "from", "to", "dates attended")
+                    if is_generic_part:
+                        group_title = await self._get_legend_or_fieldset_text(element)
+                        if group_title and group_title.strip().lower() != ext_low:
+                            return f"{group_title.strip()} - {extracted}"
+                    elif is_group_only and opt_low in ("month", "year", "day"):
+                        return f"{extracted} - {placeholder_opt}"
+                return extracted
 
         except Exception:
             pass
 
         return "Unknown question"
 
+    async def _get_aria_labelledby_text(self, element) -> str:
+        """Resolve space-separated aria-labelledby IDs into readable label text."""
+        try:
+            return await element.evaluate("""el => {
+                const ids = (el.getAttribute('aria-labelledby') || '').trim().split(/\\s+/).filter(Boolean);
+                const parts = ids.map(id => document.getElementById(id)?.textContent?.trim() || '').filter(Boolean);
+                return parts.join(' ').trim();
+            }""")
+        except Exception:
+            return ""
+
     async def _get_label_text(self, element):
         """Get associated label text"""
         element_id = await element.get_attribute("id")
         if element_id:
             label_elem = self.page.locator(f'label[for="{element_id}"]').first
-            if await label_elem.is_visible():
-                return await label_elem.text_content()
+            if await label_elem.count():
+                txt = (await label_elem.text_content() or "").strip()
+                if txt and (await label_elem.is_visible() or txt.lower() not in ("", "select")):
+                    return txt
         return ""
 
     async def _get_legend_or_fieldset_text(self, element):
@@ -1388,6 +1488,13 @@ class EasyApplyAgent:
                             return prev.textContent.trim();
                         }
                     }
+                    const dateWrap = el.closest('[data-test-date-dropdown], .fb-date-range__select, .jobs-easy-apply-form-section__grouping');
+                    if (dateWrap) {
+                        const heading = dateWrap.querySelector('legend, label, h3, h4, span[aria-hidden="false"]');
+                        if (heading && !heading.contains(el) && heading.textContent.trim()) {
+                            return heading.textContent.trim();
+                        }
+                    }
                     return '';
                 }
             """)
@@ -1395,16 +1502,19 @@ class EasyApplyAgent:
             return ""
 
     async def _get_parent_text(self, element):
-        """Get text from parent elements"""
+        """Get clean text from parent elements without swallowing <select>/<option> dumps."""
         return await element.evaluate("""
             el => {
                 let parent = el.parentElement;
                 while (parent && parent !== document.body) {
-                    const text = parent.textContent;
-                    if (text && text.trim().length > 10) {
-                        const lines = text.trim().split('\\n').map(l => l.trim()).filter(l => l);
-                        for (let line of lines) {
-                            if (line.includes('?') || line.length > 15) {
+                    const clone = parent.cloneNode(true);
+                    clone.querySelectorAll('select, option, script, style, [role="alert"], .artdeco-inline-feedback--error')
+                         .forEach(node => node.remove());
+                    const text = clone.textContent;
+                    if (text && text.trim().length > 2) {
+                        const lines = text.trim().split('\\n').map(l => l.trim()).filter(Boolean);
+                        for (const line of lines) {
+                            if (line.includes('?') || line.length > 3) {
                                 return line.substring(0, 200);
                             }
                         }
@@ -1416,6 +1526,61 @@ class EasyApplyAgent:
         """)
 
     # ───────────────────────────────────────────────────────
+    async def _select_aria_combobox_option(self, root, smart_lower: str, is_edu_field: bool) -> bool:
+        """Open a custom ARIA [role='combobox'] popup and click the best matching [role='option']."""
+        try:
+            await root.click(timeout=1500)
+            await asyncio.sleep(0.2)
+
+            listbox_id = (await root.get_attribute("aria-controls") or await root.get_attribute("aria-owns") or "").strip()
+            options_loc = (
+                self.page.locator(f'[id="{listbox_id}"] [role="option"]')
+                if listbox_id
+                else self.page.locator(f"{self.active_modal_sel} [role='option']")
+            )
+            option_els = (await options_loc.all())[:50]
+            if not option_els:
+                option_els = (await self.page.locator("[role='option']:visible").all())[:50]
+
+            items = []
+            for opt in option_els:
+                try:
+                    if not await opt.is_visible():
+                        continue
+                    txt = (await opt.text_content() or "").strip().lower()
+                    if txt:
+                        items.append((opt, txt))
+                except Exception:
+                    continue
+
+            if smart_lower:
+                for opt, txt in items:
+                    if smart_lower == txt:
+                        await opt.click(timeout=1500)
+                        log.info(f"✅ Selected ARIA combobox exact option '{txt}'")
+                        return True
+                for opt, txt in items:
+                    if smart_lower in txt or (len(txt) > 3 and txt in smart_lower):
+                        await opt.click(timeout=1500)
+                        log.info(f"✅ Selected ARIA combobox partial option '{txt}'")
+                        return True
+
+            if is_edu_field:
+                self._education_has_unmatched_field = True
+                await self.page.keyboard.press("Escape")
+                return False
+
+            for opt, txt in items:
+                if "select" not in txt and txt not in ("--", "choose"):
+                    await opt.click(timeout=1500)
+                    log.info(f"⚠️ ARIA combobox fallback selected '{txt}'")
+                    return True
+
+            await self.page.keyboard.press("Escape")
+        except Exception as e:
+            log.debug(f"ARIA combobox handling error: {e}")
+        return False
+
     async def _manual_india_select(self, select_element, options):
         """Manually scan options for India"""
         for i, option in enumerate(options):
@@ -1580,71 +1745,163 @@ class EasyApplyAgent:
             log.debug(f"Error in _handle_stuck_education_cards: {e}")
         return False
 
-    async def _ask_groq_batch(self, questions: list[str]) -> dict:
-        """Batch ask Groq for unknown questions, cache them in Supabase"""
+    @staticmethod
+    def _radio_option_matches(smart_answer: str, lbl_txt: str, value_attr: str) -> bool:
+        """Match a candidate answer against a radio option label/value without false substring hits."""
+        ans = (smart_answer or "").strip().lower()
+        lbl = (lbl_txt or "").strip().lower()
+        val = (value_attr or "").strip().lower()
+        if not ans:
+            return False
+        if ans in (lbl, val):
+            return True
+        if ans == "yes" and (
+            lbl == "yes" or lbl.startswith("yes") or "true" in val
+            or ("agree" in lbl and "disagree" not in lbl)
+        ):
+            return True
+        if ans == "no" and (
+            lbl == "no" or lbl.startswith("no") or "false" in val or "disagree" in lbl
+        ):
+            return True
+        if len(ans) >= 2 and (ans in lbl or ans in val):
+            return True
+        if len(ans) == 1:
+            tokens = set(re.findall(r"[a-z0-9]+", f"{lbl} {val}"))
+            return ans in tokens
+        return False
+
+    @staticmethod
+    def _is_positive_radio_option(lbl_txt: str, value_attr: str) -> bool:
+        """Whole-token check for positive/Yes radio options so 'Hybrid' or 'Python' never matches 'y'."""
+        lbl = (lbl_txt or "").strip().lower()
+        val = (value_attr or "").strip().lower()
+        if lbl.startswith("yes"):
+            return True
+        tokens = set(re.findall(r"[a-z0-9]+", f"{val} {lbl}"))
+        return bool(tokens & {"yes", "true", "y", "1"})
+
+    @staticmethod
+    def _unknown_key(item) -> tuple[str, str]:
+        """Return a stable (question, field_type) key for string or metadata dict unknowns."""
+        if isinstance(item, dict):
+            return (str(item.get("question") or "").strip(), str(item.get("field_type") or "text").strip().lower())
+        return (str(item or "").strip(), "text")
+
+    def _is_scouted_unknown(self, question: str) -> bool:
+        q_norm = question.strip()
+        for item in self._scouted_unknowns:
+            q_item, _ = self._unknown_key(item)
+            if q_item == q_norm:
+                return True
+        return False
+
+    @staticmethod
+    def _cache_key(question: str, field_type: str = "text") -> str:
+        ft = (field_type or "text").strip().lower()
+        return f"{ft}::{question}"
+
+    @staticmethod
+    def _is_answer_compatible_with_type(ans: str, field_type: str) -> bool:
+        """Guard legacy untyped cache entries against cross-type reuse (e.g. radio 'Yes' -> number input)."""
+        low = str(ans).strip().lower()
+        ft = (field_type or "text").strip().lower()
+        if not low:
+            return False
+        if ft == "number":
+            return bool(re.search(r"\d", low)) and low not in ("yes", "no")
+        if ft == "radio":
+            if low.startswith("http"):
+                return False
+            if re.fullmatch(r"\d+", low) and int(low) > 100:
+                return False
+            return len(low) <= 60
+        return True
+
+    async def _ask_groq_batch(self, questions: list) -> dict:
+        """Batch ask Groq for unknown questions with field type & options metadata, caching by type."""
         if not questions:
             return {}
-            
-        log.info(f"🧠 Asking Groq for {len(questions)} unknown questions...")
-        
+
+        normalized_items = []
+        for idx, raw_item in enumerate(questions):
+            if isinstance(raw_item, dict):
+                q_text = str(raw_item.get("question") or "").strip()
+                f_type = str(raw_item.get("field_type") or "text").strip().lower()
+                opts = [str(o).strip() for o in (raw_item.get("options") or []) if str(o).strip()]
+            else:
+                q_text = str(raw_item or "").strip()
+                f_type = "text"
+                opts = []
+            if not q_text:
+                continue
+            entry = {"id": str(idx), "question": q_text, "field_type": f_type}
+            if opts:
+                entry["options"] = opts
+            normalized_items.append(entry)
+
+        if not normalized_items:
+            return {}
+
+        log.info(f"🧠 Asking Groq for {len(normalized_items)} unknown questions...")
+
         # Prune cached_answers from user_profile to keep prompt tokens lean
         clean_profile = {k: v for k, v in self.user_profile.items() if k != "cached_answers"}
-        
+
         prompt = f"""
 You are an expert AI filling out a job application for this user.
 Answer the following questions based strictly on the user profile below.
-Return ONLY a valid JSON object mapping the exact question string to the answer string.
+Each entry includes "id", "question", "field_type" ("radio", "select", "number", or "text"), and optionally "options".
+Return ONLY a valid JSON object mapping each entry's "id" string (e.g. "0", "1") to its answer string.
 
 ANSWERING GUIDELINES:
-1. For numeric questions (years of experience, notice period), return a single number string (e.g. "2" not "2 years").
-2. For Yes/No or binary choice questions, return strictly "Yes" or "No".
-3. Work Authorization & Visa Sponsorship:
+1. Respect "field_type" and "options" strictly:
+   - If "options" is provided ("radio" or "select"), return STRICTLY one exact option string from "options".
+   - If "field_type" is "radio" and no options are listed, return strictly "Yes" or "No".
+   - If "field_type" is "number", return a single numeric string (e.g. "2" not "2 years").
+2. Work Authorization & Visa Sponsorship:
    - Check candidate's application_preferences.work_authorization (citizenship and target_countries).
    - Match the country the job or question refers to against target_countries.
    - If candidate specified can_work_without_sponsorship: true for that country, answer "Yes" to authorization and "No" to requiring sponsorship.
    - If candidate specified can_work_without_sponsorship: false, answer "No" to authorization and "Yes" to requiring sponsorship.
-4. Experience (2-Way Experience Policy):
+3. Experience (2-Way Experience Policy):
    - Check candidate's application_preferences.experience.
    - If question asks about corporate/organization/company/employer tenure, use employment_years (e.g. "0" for freshers).
    - If question asks about hands-on coding, projects, or specific technologies (Python, React, AWS, etc.), use hands_on_years.
    - For fresher/recent graduate questions: if employment_years is "0" or <= 1, answer "Yes".
-5. Compensation:
+4. Compensation:
    - Check candidate's application_preferences.compensation.
-   - If current salary mode is prefer_not_to_say, return "Negotiable" (or "0" if numeric field).
-   - For expected salary, use expected_amount (or range min_amount / max_amount if a range is requested).
-6. Availability & Notice Period:
+   - If current salary mode is prefer_not_to_say, return "Negotiable" (or "0" if field_type is "number").
+   - For expected salary questions, compare against expected_amount if "field_type" is "radio" (answer "Yes"/"No" based on candidate expectations), or return expected_amount for text/number fields.
+5. Availability & Notice Period:
    - Check candidate's application_preferences.availability.
    - Notice period map: immediate = 0 days, 15_days = 15, 30_days = 30, 60_days = 60, 90_days = 90.
-7. Work Style & Relocation:
-   - Check candidate's application_preferences.work_style.
-   - willing_to_relocate: "yes" -> "Yes", "no" -> "No".
-   - preferred_work_modes: remote, hybrid, onsite.
-8. Demographics (Gender, Disability, Veteran Status):
+6. Work Style & Relocation:
+   - Check candidate's application_preferences.work_style (location, willing_to_relocate, preferred_work_modes).
+   - Compare walk-in/onsite city requirements against candidate location and willing_to_relocate honestly.
+7. Demographics (Gender, Disability, Veteran Status):
    - Check candidate's application_preferences.demographics.
    - If "prefer_not_to_say", answer "Prefer not to say" or "I do not wish to answer".
-9. Criminal Background & Disciplinary History:
+8. Criminal Background & Disciplinary History:
    - The candidate has a completely clean background with no criminal history, no felony or misdemeanor convictions, and no disciplinary actions.
    - Pay critical attention to linguistic polarity and double negatives:
      * "Have you been convicted of a crime / felony?": "No"
      * "Do you certify that you have NO criminal record / are free of convictions?": "Yes"
      * "Are you willing to undergo background checks and drug screenings?": "Yes"
      * "Are you subject to any non-compete agreements?": "No"
-10. Social Profiles & Links:
-    - For GitHub, return the candidate's GitHub URL from profile.links or "https://github.com".
-    - For Portfolio/Website, return the candidate's portfolio URL from profile.links.
-    - For LinkedIn, return the candidate's LinkedIn URL from profile.links.
-11. Education & Degrees:
-    - For School/College: return candidate's education[0].school if available, else standard university name.
-    - For Degree: return candidate's education[0].degree (or "Bachelor's Degree").
-    - For Discipline/Major: return candidate's education[0].discipline (or "Computer Science").
-12. Do NOT ask to confirm user details or output conversational text. Output ONLY valid JSON.
+9. Social Profiles & Links:
+   - For GitHub/Portfolio/LinkedIn URL text fields, return the URL from profile.links; for "Can you provide..." binary questions, return "Yes" if link exists.
+10. Education & Degrees:
+   - Return candidate's education[0] details when asked, or pick the closest choice in "options".
+11. Do NOT ask to confirm user details or output conversational text. Output ONLY valid JSON keyed by "id".
 
 User Profile:
 {json.dumps(clean_profile, indent=2)}
 
 Questions:
-{json.dumps(questions, indent=2)}
+{json.dumps(normalized_items, indent=2)}
 """
+        id_map = {item["id"]: item for item in normalized_items}
         try:
             completion = await asyncio.to_thread(
                 client.chat.completions.create,
@@ -1662,16 +1919,34 @@ Questions:
                 p_tok = getattr(completion.usage, 'prompt_tokens', 0)
                 c_tok = getattr(completion.usage, 'completion_tokens', 0)
                 t_tok = getattr(completion.usage, 'total_tokens', 0)
-                log.info(f"📊 [GROQ_TOKEN_METRICS] Questions: {len(questions)} | Prompt Tokens: {p_tok} | Completion Tokens: {c_tok} | Total Tokens: {t_tok}")
+                log.info(f"📊 [GROQ_TOKEN_METRICS] Questions: {len(normalized_items)} | Prompt Tokens: {p_tok} | Completion Tokens: {c_tok} | Total Tokens: {t_tok}")
 
             response_text = completion.choices[0].message.content
-            new_answers = json.loads(response_text)
+            raw_answers = json.loads(response_text)
+
+            new_answers = {}
+            typed_updates = {}
+            for raw_k, raw_v in raw_answers.items():
+                key_str = str(raw_k).strip()
+                ans_str = str(raw_v).strip()
+                if key_str in id_map:
+                    item = id_map[key_str]
+                    q_text, f_type = item["question"], item["field_type"]
+                else:
+                    q_text = key_str
+                    matched_item = next((it for it in normalized_items if it["question"] == q_text), None)
+                    f_type = matched_item["field_type"] if matched_item else "text"
+
+                if self._is_polluted_cache_key(q_text):
+                    continue
+                new_answers[q_text] = ans_str
+                typed_updates[self._cache_key(q_text, f_type)] = ans_str
             
-            # Update cache in memory
+            # Update cache in memory using typed keys ("radio::...", "number::...", etc.)
             if "cached_answers" not in self.user_profile:
                 self.user_profile["cached_answers"] = {}
-                
-            self.user_profile["cached_answers"].update(new_answers)
+
+            self.user_profile["cached_answers"].update(typed_updates)
             
             # Persist cache to DB immediately to avoid data loss
             if self.user_id:
@@ -1680,7 +1955,7 @@ Questions:
                     # Use the email column as requested by user
                     existing = supabase.table("User").select("user_data").eq("email", self.user_id).single().execute()
                     current_data = existing.data.get("user_data") or {}
-                    current_data["cached_answers"] = self.user_profile["cached_answers"]
+                    current_data["cached_answers"] = self._sanitize_cached_answers(self.user_profile["cached_answers"])
                     supabase.table("User").update({"user_data": current_data}).eq("email", self.user_id).execute()
                     log.info(f"💾 Incremental cache persisted to Supabase for {self.user_id}")
                 except Exception as e:
@@ -1691,30 +1966,73 @@ Questions:
         except Exception as e:
             log.error(f"Groq API error or rate limit hit: {e}. Using fallback guesswork.")
             fallback_answers = {}
-            for q in questions:
-                fallback_answers[q] = self._get_fallback_guess(q, "text")
+            for item in normalized_items:
+                q_text, f_type = item["question"], item["field_type"]
+                fallback_answers[q_text] = self._get_fallback_guess(q_text, f_type)
                 
             # Do NOT persist fallback/dummy answers into cache or DB so we can retry Groq later when rate limit resets
             return fallback_answers
+
+    @staticmethod
+    def _is_polluted_cache_key(key: str) -> bool:
+        """Detect concatenated <select> option dumps (e.g. 'MonthJanuaryFebruary...', 'Year20362035...')."""
+        if not isinstance(key, str) or not key.strip():
+            return True
+        bare = key.split("::", 1)[1] if "::" in key else key
+        low = bare.strip().lower()
+        if any(sig in low for sig in ("januaryfebruary", "februarymarch", "20362035", "202620252024", "202520242023")):
+            return True
+        if not low.startswith("http") and re.search(r"\S{45,}", low):
+            return True
+        return len(low) > 350
+
+    @classmethod
+    def _sanitize_cached_answers(cls, cached: dict | None) -> dict:
+        if not isinstance(cached, dict):
+            return {}
+        return {
+            k: v for k, v in cached.items()
+            if isinstance(k, str) and not cls._is_polluted_cache_key(k)
+        }
 
     def _normalize_q(self, text: str) -> str:
         if not text: return ""
         cleaned = re.sub(r'[\*\?:,\n\r\t]', ' ', text.lower())
         return " ".join(cleaned.split())
 
-    def _find_in_cache(self, question: str, cached: dict) -> str | None:
-        if not cached:
+    def _find_in_cache(self, question: str, cached: dict, field_type: str = "text") -> str | None:
+        if not cached or self._is_polluted_cache_key(question):
             return None
-        if question in cached:
-            return str(cached[question])
-            
+        ft = (field_type or "text").strip().lower()
+        typed_k = self._cache_key(question, ft)
+        if typed_k in cached:
+            return str(cached[typed_k])
+
         norm_q = self._normalize_q(question)
+        # 1. Exact/fuzzy match against same-type keys first
         for c_k, c_v in cached.items():
+            if not isinstance(c_k, str) or "::" not in c_k or self._is_polluted_cache_key(c_k):
+                continue
+            c_ft, bare_q = c_k.split("::", 1)
+            if c_ft.strip().lower() != ft:
+                continue
+            norm_ck = self._normalize_q(bare_q)
+            if norm_q == norm_ck or (len(norm_q) > 10 and (norm_ck in norm_q or norm_q in norm_ck)):
+                return str(c_v)
+
+        # 2. Backward-compatible fallback for legacy untyped keys only if answer fits field_type
+        if question in cached and self._is_answer_compatible_with_type(str(cached[question]), ft):
+            return str(cached[question])
+
+        for c_k, c_v in cached.items():
+            if not isinstance(c_k, str) or "::" in c_k or self._is_polluted_cache_key(c_k):
+                continue
+            val_str = str(c_v)
+            if not self._is_answer_compatible_with_type(val_str, ft):
+                continue
             norm_ck = self._normalize_q(c_k)
-            if norm_q == norm_ck:
-                return str(c_v)
-            if len(norm_q) > 10 and (norm_ck in norm_q or norm_q in norm_ck):
-                return str(c_v)
+            if norm_q == norm_ck or (len(norm_q) > 10 and (norm_ck in norm_q or norm_q in norm_ck)):
+                return val_str
         return None
 
     def _get_cached_or_smart_answer(self, question: str, field_type: str = "text") -> str:
@@ -1723,15 +2041,15 @@ Questions:
         if ans is not None:
             return ans
             
-        # 2. Cache check (with normalized fuzzy matching)
+        # 2. Cache check (typed + legacy compatibility)
         cached = self.user_profile.get("cached_answers", {})
-        cached_val = self._find_in_cache(question, cached)
+        cached_val = self._find_in_cache(question, cached, field_type=field_type)
         if cached_val is not None:
             log.info(f"🧠 Retrieved '{question}' from cache")
             return cached_val
             
         # 3. Last resort fallback
-        if field_type == "text":
+        if field_type in ("text", "number"):
             if any(word in question.lower() for word in ["how many", "number", "count", "years", "experience"]):
                 hands_on = self.app_prefs.get("experience", {}).get("hands_on_years") or MY_HANDS_ON_EXPERIENCE or "1"
                 return str(hands_on)
@@ -1935,9 +2253,14 @@ Questions:
                 ).all()
                 
                 unknowns_to_batch = []
+                seen_pass1_keys = set()
+                seen_scouted_keys = {self._unknown_key(x) for x in self._scouted_unknowns}
                 for inp in all_inputs:
                     inp_type = (await inp.get_attribute("type") or "").lower()
-                    is_choice = inp_type in ["radio", "checkbox"]
+                    if inp_type == "checkbox":
+                        continue
+                    role_attr = (await inp.get_attribute("role") or "").lower()
+                    is_choice = inp_type == "radio" or role_attr == "radio"
                     if is_choice or await inp.is_visible():
                         q_text = await self._get_question_text(inp)
                         if q_text and q_text != "Unknown question":
@@ -1945,18 +2268,68 @@ Questions:
                             q_lower = q_text.lower()
                             if ".pdf" in q_lower or ".doc" in q_lower:
                                 continue
-                                
-                            f_type = "radio" if is_choice else "text"
+
+                            meta = await inp.evaluate("""el => {
+                                const tag = (el.tagName || '').toLowerCase();
+                                const role = (el.getAttribute('role') || '').toLowerCase();
+                                const im = (el.getAttribute('inputmode') || '').toLowerCase();
+                                let opts = [];
+                                if (tag === 'select') {
+                                    const allOpts = Array.from(el.options || []).map(o => (o.text || '').trim()).filter(Boolean);
+                                    const filtered = allOpts.filter(t => !['select', 'select an option', 'choose', 'please make a selection', '--'].includes(t.toLowerCase()));
+                                    if (filtered.length <= 60) opts = filtered.slice(0, 30);
+                                } else if ((el.type || '').toLowerCase() === 'radio' || role === 'radio') {
+                                    const grp = el.closest('[role="radiogroup"], fieldset');
+                                    const radios = grp ? Array.from(grp.querySelectorAll('input[type="radio"], [role="radio"]')) : [el];
+                                    const seen = new Set();
+                                    for (const r of radios) {
+                                        let txt = '';
+                                        if (r.id) {
+                                            const lb = document.querySelector(`label[for="${CSS.escape(r.id)}"]`);
+                                            if (lb) txt = (lb.textContent || '').trim();
+                                        }
+                                        if (!txt) {
+                                            const row = r.closest('div');
+                                            if (row) txt = (row.textContent || '').trim();
+                                        }
+                                        if (txt && !seen.has(txt)) {
+                                            seen.add(txt);
+                                            opts.push(txt);
+                                        }
+                                        if (opts.length >= 15) break;
+                                    }
+                                }
+                                return { tag, role, im, opts };
+                            }""")
+                            if is_choice:
+                                f_type = "radio"
+                            elif meta["tag"] == "select" or meta["role"] == "combobox":
+                                f_type = "select"
+                            elif inp_type == "number" or meta["im"] in ("numeric", "decimal"):
+                                f_type = "number"
+                            else:
+                                f_type = "text"
+
+                            item_key = (q_text, f_type)
+                            if item_key in seen_pass1_keys:
+                                continue
+                            seen_pass1_keys.add(item_key)
+
                             if self._get_smart_answer(q_text, f_type) is None:
                                 cached = self.user_profile.get("cached_answers", {})
-                                if self._find_in_cache(q_text, cached) is None and q_text not in unknowns_to_batch:
-                                    unknowns_to_batch.append(q_text)
+                                if self._find_in_cache(q_text, cached, field_type=f_type) is None and item_key not in seen_scouted_keys:
+                                    unknown_item = {"question": q_text, "field_type": f_type, "options": meta["opts"]}
+                                    unknowns_to_batch.append(unknown_item)
+                                    seen_scouted_keys.add(item_key)
                 
                 if unknowns_to_batch:
                     # Scout mode: Add to tracked unknowns instead of immediately deferring
+                    existing_keys = {self._unknown_key(x) for x in self._scouted_unknowns}
                     for u in unknowns_to_batch:
-                        if u not in self._scouted_unknowns:
+                        uk = self._unknown_key(u)
+                        if uk not in existing_keys:
                             self._scouted_unknowns.append(u)
+                            existing_keys.add(uk)
                     log.info(f"🕵️ Scout Mode: Tracked {len(unknowns_to_batch)} new unknown questions. Proceeding to next step with dummy answers.")
             except Exception as e:
                 if str(e).startswith("DEFER_JOB:"):
@@ -2013,43 +2386,75 @@ Questions:
 
                     log.info(f"🔽 Processing dropdown: '{question}...' - Answer: '{smart_answer}'")
 
-                    # Fast atomic extraction of options
-                    is_native_select = await root.evaluate("el => el.tagName === 'SELECT'")
-                    options_data = []
-                    if is_native_select:
-                        options_data = await root.evaluate("""
-                            el => Array.from(el.options || []).map((o, idx) => ({
-                                index: idx,
-                                text: (o.text || '').trim().toLowerCase(),
-                                value: (o.value || '').trim().toLowerCase()
-                            }))
-                        """)
-                    else:
-                        combobox_options = (await root.locator("option").all())[:50]
-                        for i, opt in enumerate(combobox_options):
-                            txt = (await opt.text_content() or "").strip().lower()
-                            val = (await opt.get_attribute("value") or "").strip().lower()
-                            options_data.append({"index": i, "text": txt, "value": val})
+                    is_country_dropdown = any(keyword in question.lower() for keyword in [
+                        "country", "which country", "confirm the country",
+                        "country you currently live", "country in which",
+                        "currently reside", "where do you currently live", "where do you reside"
+                    ])
 
-                    match_found = False
+                    is_native_select = await root.evaluate("el => el.tagName === 'SELECT'")
+                    if is_country_dropdown and is_native_select:
+                        log.info(f"🌍 DETECTED COUNTRY DROPDOWN: {question}")
+                        options = await root.locator("option").all()
+                        target_country = (MY_CURRENT_COUNTRY or "India").strip().lower()
+                        country_found = False
+                        not_listed_index = -1
+
+                        for i, opt in enumerate(options):
+                            txt = (await opt.text_content() or "").lower().strip()
+                            val = (await opt.get_attribute("value") or "").lower().strip()
+                            if target_country in txt or target_country in val:
+                                await root.select_option(index=i)
+                                log.info(f"✅ FOUND AND SELECTED {target_country.upper()}: {txt}")
+                                country_found = True
+                                break
+
+                        if not country_found:
+                            for i, opt in enumerate(options):
+                                txt = (await opt.text_content() or "").lower().strip()
+                                if any(phrase in txt for phrase in ["not listed", "not in list", "other", "others", "not mentioned", "not available", "unlisted"]):
+                                    not_listed_index = i
+                                    break
+                            if not_listed_index >= 0:
+                                await root.select_option(index=not_listed_index)
+                                await asyncio.sleep(1.0)
+                                self._country_not_in_list = True
+                                log.info("🚨 FLAG SET: _country_not_in_list = True")
+                        continue
+
                     smart_lower = (smart_answer or "").lower().strip()
 
-                    for opt in options_data:
-                        txt = opt["text"]
-                        val = opt["value"]
-                        if smart_lower == txt or smart_lower == val:
-                            await root.select_option(index=opt["index"])
-                            log.info(f"✅ Selected matching option '{txt}'")
-                            match_found = True
-                            break
-                        elif smart_lower in txt or (len(txt) > 3 and txt in smart_lower):
-                            await root.select_option(index=opt["index"])
-                            log.info(f"✅ Selected partial matching option '{txt}'")
-                            match_found = True
-                            break
+                    if not is_native_select:
+                        # Custom ARIA comboboxes expose [role='option'] in a popup listbox rather than native <option> tags.
+                        await self._select_aria_combobox_option(root, smart_lower, is_edu_field)
+                        continue
+
+                    options_data = await root.evaluate("""
+                        el => Array.from(el.options || []).map((o, idx) => ({
+                            index: idx,
+                            text: (o.text || '').trim().toLowerCase(),
+                            value: (o.value || '').trim().toLowerCase()
+                        }))
+                    """)
+
+                    match_found = False
+                    if smart_lower:
+                        for opt in options_data:
+                            txt = opt["text"]
+                            val = opt["value"]
+                            if smart_lower == txt or smart_lower == val:
+                                await root.select_option(index=opt["index"])
+                                log.info(f"✅ Selected matching option '{txt}'")
+                                match_found = True
+                                break
+                            elif smart_lower in txt or (len(txt) > 3 and txt in smart_lower):
+                                await root.select_option(index=opt["index"])
+                                log.info(f"✅ Selected partial matching option '{txt}'")
+                                match_found = True
+                                break
 
                     # Education-specific intelligent fallback
-                    if not match_found and is_native_select and is_edu_field:
+                    if not match_found and is_edu_field:
                         q_lower = question.lower()
                         if any(w in q_lower for w in ["degree", "highest level"]):
                             for opt in options_data:
@@ -2083,7 +2488,7 @@ Questions:
                         log.info(f"⚠️ Education field '{question}' has NO legitimate match. Will delete education block.")
 
                     # Generic fallback: ONLY for NON-EDUCATION dropdowns! Avoid picking fake universities or degrees!
-                    if not match_found and len(options_data) > 1 and is_native_select and not is_edu_field:
+                    if not match_found and len(options_data) > 1 and not is_edu_field:
                         chosen_idx = 1
                         for opt in options_data[1:]:
                             txt = opt["text"]
@@ -2092,66 +2497,6 @@ Questions:
                                 break
                         await root.select_option(index=chosen_idx)
                         log.info(f"⚠️ No matching option found; selected non-empty fallback option index {chosen_idx}")
-
-                    # ENHANCED country/residence detection
-                    is_country_dropdown = any(keyword in question.lower() for keyword in [
-                        "country", "live", "reside", "where do you currently", "current location", 
-                        "confirm the country", "which country", "country you currently live",
-                        "country in which", "please confirm", "currently reside"
-                    ])
-
-                    if is_country_dropdown:
-                        log.info(f"🌍 DETECTED COUNTRY DROPDOWN: {question}")
-                        
-                        # For native select elements
-                        if await root.evaluate("el => el.tagName === 'SELECT'"):
-                            options = await root.locator("option").all()
-                            india_found = False
-                            not_listed_index = -1
-                            
-                            log.info(f"📋 Found {len(options)} options in country dropdown")
-                            
-                            # First pass: look for India
-                            for i, opt in enumerate(options):
-                                txt = (await opt.text_content() or "").lower().strip()
-                                val = (await opt.get_attribute("value") or "").lower().strip()
-                                
-                                if "india" in txt or "india" in val:
-                                    await root.select_option(index=i)
-                                    log.info(f"✅ FOUND AND SELECTED INDIA: {txt}")
-                                    india_found = True
-                                    break
-                            
-                            # Second pass: if India not found, look for "Not listed"
-                            if not india_found:
-                                log.info("🔍 INDIA NOT FOUND - SEARCHING FOR 'NOT LISTED'")
-                                for i, opt in enumerate(options):
-                                    txt = (await opt.text_content() or "").lower().strip()
-                                    
-                                    if any(phrase in txt for phrase in ["not listed", "not in list", "other", "others", "not mentioned", "not available", "unlisted"]):
-                                        not_listed_index = i
-                                        log.info(f"🎯 FOUND 'NOT LISTED' at index {i}: '{txt}'")
-                                        break
-                                
-                                if not_listed_index >= 0:
-                                    log.info(f"⚠️ SELECTING 'NOT LISTED' at index {not_listed_index}")
-                                    await root.select_option(index=not_listed_index)
-                                    await asyncio.sleep(1.0)
-                                    
-                                    self._country_not_in_list = True
-                                    log.info("🚨 FLAG SET: _country_not_in_list = True")
-                        continue
-
-                    # Regular dropdown handling
-                    else:
-                        if await root.evaluate("el => el.tagName === 'SELECT'"):
-                            options = await root.locator("option").all()
-                            for i, opt in enumerate(options):
-                                txt = (await opt.text_content() or "").lower()
-                                if smart_answer.lower() in txt:
-                                    await root.select_option(index=i)
-                                    log.info(f"✅ Selected '{smart_answer}' in select")
-                                    break
 
                 except Exception as e:
                     log.debug(f"Dropdown error: {e}")
@@ -2270,10 +2615,12 @@ Questions:
                     elif self._country_not_in_list and any(w in (placeholder + question.lower()) for w in ["country", "specify", "other"]):
                         continue
                     else:
-                        answer = self._get_cached_or_smart_answer(question, "text")
+                        input_mode_attr = (await inp.get_attribute("inputmode") or "").lower()
+                        txt_f_type = "number" if (typ == "number" or input_mode_attr in ("numeric", "decimal")) else "text"
+                        answer = self._get_cached_or_smart_answer(question, txt_f_type)
                         
                         # Scout mode dummy answers
-                        if question in self._scouted_unknowns:
+                        if self._is_scouted_unknown(question):
                             for dummy in ["0", "1", "Yes"]:
                                 await inp.fill(dummy)
                                 await inp.dispatch_event("input")
@@ -2308,14 +2655,21 @@ Questions:
                                 # It's not a direct number. Let's see if the field is numeric or expects a number
                                 input_type = (await inp.get_attribute("type") or "").lower()
                                 input_mode = (await inp.get_attribute("inputmode") or "").lower()
+                                inp_tag = (await inp.evaluate("el => (el.tagName || '').toLowerCase()") or "")
+                                q_low = question.lower()
                                 is_numeric_field = (
                                     input_type == "number" or
                                     input_mode in ["numeric", "decimal"] or
-                                    any(word in question.lower() for word in [
-                                        "ctc", "salary", "fixed component", "experience", "years", 
-                                        "notice period", "days", "months", "c fixed", "exp", "notice",
-                                        "compensation", "joining", "how soon"
-                                    ])
+                                    (
+                                        inp_tag != "textarea" and (
+                                            any(word in q_low for word in [
+                                                "ctc", "salary", "fixed component", "experience", "years",
+                                                "notice period", "days", "months", "c fixed", "notice",
+                                                "compensation", "joining within", "days to join", "how soon"
+                                            ])
+                                            or bool(re.search(r"\bexp\b", q_low))
+                                        )
+                                    )
                                 )
                                 
                                 if is_numeric_field:
@@ -2460,15 +2814,7 @@ Questions:
                                     }""")
                                     lbl_txt = (row_text or "").strip().lower()
 
-                                is_match = False
-                                if smart_answer in [lbl_txt, value_attr]:
-                                    is_match = True
-                                elif smart_answer == "yes" and (lbl_txt == "yes" or lbl_txt.startswith("yes") or "true" in value_attr or "agree" in lbl_txt):
-                                    is_match = True
-                                elif smart_answer == "no" and (lbl_txt == "no" or lbl_txt.startswith("no") or "false" in value_attr or "disagree" in lbl_txt):
-                                    is_match = True
-                                elif smart_answer in lbl_txt or smart_answer in value_attr:
-                                    is_match = True
+                                is_match = self._radio_option_matches(smart_answer, lbl_txt, value_attr)
 
                                 if is_match:
                                     await _select_radio_option(r, lbl)
@@ -2494,7 +2840,7 @@ Questions:
                                         }""")
                                         lbl_txt = (row_text or "").strip().lower()
 
-                                    if any(x in (value_attr + " " + lbl_txt) for x in ("yes", "true", "y", "1")):
+                                    if self._is_positive_radio_option(lbl_txt, value_attr):
                                         await _select_radio_option(r, lbl)
                                         log.warning(f"✅ Fallback radio to Yes/True (Option: '{lbl_txt}')")
                                         fallback_success = True
@@ -2548,15 +2894,7 @@ Questions:
                             txt = (txt or "").strip().lower()
                             value_attr = (await r.get_attribute("value") or "").lower()
                             
-                            is_match = False
-                            if smart_answer in [txt, value_attr]:
-                                is_match = True
-                            elif smart_answer == "yes" and (txt == "yes" or txt.startswith("yes") or "true" in value_attr or "agree" in txt):
-                                is_match = True
-                            elif smart_answer == "no" and (txt == "no" or txt.startswith("no") or "false" in value_attr or "disagree" in txt):
-                                is_match = True
-                            elif smart_answer in txt or smart_answer in value_attr:
-                                is_match = True
+                            is_match = self._radio_option_matches(smart_answer, txt, value_attr)
 
                             if is_match:
                                 try:
@@ -2876,7 +3214,8 @@ async def main(
     pw = None,
     browser = None,
     context = None,
-    page = None
+    page = None,
+    max_applies: int | None = None,
 ):
     if jobs_applied_counter is None:
         jobs_applied_counter = [0]
@@ -3068,10 +3407,21 @@ async def main(
         agent = EasyApplyAgent(page, user_id=progress_user, user_profile=user_profile)
         applied = []
         failed = []
+        new_applies_count = 0
+        deferred_jobs = []
+        questions_buffer = []
+        job_tracker = {} # url -> list of questions
+        daily_limit_hit = False
 
         # ── Helper: emit progress after each job outcome ──────────────
         def emit(success: bool, current_url: str | None, company_name: str | None, reason: str ="", is_already_applied: bool = False):
+            nonlocal new_applies_count, daily_limit_hit
             jobs_applied_counter[0] += 1
+            if success and not is_already_applied:
+                new_applies_count += 1
+                if max_applies is not None and new_applies_count >= max_applies:
+                    log.warning(f"🛑 Reached remaining daily quota ({max_applies}). Stopping further applies cleanly.")
+                    daily_limit_hit = True
             progress = min(int((jobs_applied_counter[0] / total_jobs) * 89) + 11, 99)
 
             company = normalize_company_name(company_name)
@@ -3107,15 +3457,11 @@ async def main(
                     "success":  success,
                 })
 
-        
-        # ── Per-job apply loop & Rolling API Architecture ───────────────────
-        deferred_jobs = []
-        questions_buffer = []
-        job_tracker = {} # url -> list of questions
-        daily_limit_hit = False
-
         async def process_job(job, idx, is_retry=False):
             nonlocal daily_limit_hit
+            if daily_limit_hit or (max_applies is not None and new_applies_count >= max_applies):
+                daily_limit_hit = True
+                return
             
             url, b64 = job.get("job_url"), job.get("resume_binary")
             company_name = job.get("company_name")
@@ -3192,10 +3538,13 @@ async def main(
                     deferred_jobs.append(job)
                     job_tracker[url] = unknowns
                     
-                    # Add to buffer
+                    # Add to buffer (deduplicate by (question, field_type))
+                    buf_keys = {agent._unknown_key(x) for x in questions_buffer}
                     for uq in unknowns:
-                        if uq not in questions_buffer:
+                        uk = agent._unknown_key(uq)
+                        if uk not in buf_keys:
                             questions_buffer.append(uq)
+                            buf_keys.add(uk)
                     return
                 else:
                     # Check if we have scouted unknowns
@@ -3208,10 +3557,13 @@ async def main(
                         deferred_jobs.append(job)
                         job_tracker[url] = unknowns
                         
-                        # Add to buffer
+                        # Add to buffer (deduplicate by (question, field_type))
+                        buf_keys = {agent._unknown_key(x) for x in questions_buffer}
                         for uq in unknowns:
-                            if uq not in questions_buffer:
+                            uk = agent._unknown_key(uq)
+                            if uk not in buf_keys:
                                 questions_buffer.append(uq)
+                                buf_keys.add(uk)
                         return
                     failed.append(url)
                     log.error(f"❌ Job {idx} modal error: {e}")
@@ -3275,7 +3627,12 @@ async def main(
                 if d_url in job_tracker:
                     q_list = job_tracker[d_url]
                     # Check both candidate profile rules (_get_smart_answer) and Groq cache (_find_in_cache)
-                    is_ready = all(agent._get_cached_or_smart_answer(q) is not None for q in q_list)
+                    cached_map = agent.user_profile.get("cached_answers", {})
+                    is_ready = all(
+                        agent._get_smart_answer(*agent._unknown_key(q)) is not None
+                        or agent._find_in_cache(agent._unknown_key(q)[0], cached_map, field_type=agent._unknown_key(q)[1]) is not None
+                        for q in q_list
+                    )
                     
                     # On final pass, force retry so form submission is attempted using smart fallbacks
                     if is_ready or defer_pass == MAX_DEFER_RETRY_PASSES - 1:
@@ -3310,10 +3667,14 @@ async def main(
         log.info(f"{'='*60}")
 
         # ── Delayed DB Write ─────────────────────────────────────────────
-        if user_id and agent.user_profile:
+        user_email = (
+            progress_user
+            or agent.user_profile.get("email")
+            or (agent.user_profile.get("user") or {}).get("email", "")
+        )
+        if (user_email or user_id) and agent.user_profile:
             from config import supabase
             try:
-                user_email = agent.user_profile.get("email", "")
                 q_user = supabase.table("User").select("user_data").limit(1)
                 if user_email:
                     q_user = q_user.eq("email", user_email)
@@ -3326,7 +3687,8 @@ async def main(
                 merged_ud = dict(existing_ud)
                 for k, v in agent.user_profile.items():
                     if k == "cached_answers" and isinstance(v, dict):
-                        merged_ud["cached_answers"] = {**(merged_ud.get("cached_answers") or {}), **v}
+                        merged_cached = {**(merged_ud.get("cached_answers") or {}), **v}
+                        merged_ud["cached_answers"] = EasyApplyAgent._sanitize_cached_answers(merged_cached)
                     else:
                         merged_ud[k] = v
 
@@ -3476,8 +3838,9 @@ async def _async_apply_pipeline(job_id: str, job_data: dict, log_callback):
     except Exception as cfg_e:
         log.warning(f"Could not fetch dynamic MAX_DAILY_APPLY_LIMIT from DB: {cfg_e}")
 
-    # Proactive daily limit check
-    if db_daily_count >= max_daily_limit:
+    # Proactive daily limit check & buffer slicing (remaining quota + up to 10 skip buffer)
+    daily_remaining_quota = max(0, max_daily_limit - db_daily_count)
+    if daily_remaining_quota <= 0:
         raise Exception(f"Daily Easy Apply limit of {max_daily_limit} reached. Stopping pipeline proactively.")
 
     # Resume from any checkpoint already persisted on this session's row.
@@ -3488,6 +3851,10 @@ async def _async_apply_pipeline(job_id: str, job_data: dict, log_callback):
     # Across sessions (new job_id): also skip jobs already successfully applied.
     processed = set(applied_so_far) | set(failed_so_far) | history_applied
     remaining = [j for j in jobs_to_apply if j.get("job_url") not in processed]
+    max_candidates_budget = daily_remaining_quota + 10
+    if len(remaining) > max_candidates_budget:
+        log.info(f"Capping candidate queue from {len(remaining)} to {max_candidates_budget} (quota={daily_remaining_quota} + 10 skip buffer)")
+        remaining = remaining[:max_candidates_budget]
 
     # Safety-net: guarantee applied + failed == total_jobs. Any selected job that never
     # produces an applied/skipped event — one filtered out as already-applied, or dropped
@@ -3572,16 +3939,16 @@ async def _async_apply_pipeline(job_id: str, job_data: dict, log_callback):
                 curr_user = supabase.table("User").select("daily_apply_count").eq("email", email).single().execute()
                 new_count = (curr_user.data.get("daily_apply_count") or 0) + 1
                 
-                from datetime import date
                 supabase.table("User").update({
                     "applied_jobs": merged,
                     "daily_apply_count": new_count,
-                    "daily_apply_date": date.today().isoformat()
+                    "daily_apply_date": datetime.now(timezone.utc).date().isoformat()
                 }).eq("email", email).execute()
         except Exception as e:
             print(f"Checkpoint write failed: {e}")
 
-    jobs_queue = asyncio.Queue()
+    jobs_queue = asyncio.Queue(maxsize=2)
+    tailor_cancel_event = threading.Event()
 
     # ── Producer function: Batched Tailoring (only the remaining jobs) ──
     async def tailor_producer():
@@ -3632,7 +3999,15 @@ async def _async_apply_pipeline(job_id: str, job_data: dict, log_callback):
                 # remaining batches. On failure, enqueue the jobs with default resume_binary
                 # so the consumer still processes them.
                 try:
-                    raw_tailored = await asyncio.to_thread(process_batch, resume_url, batch_jobs, user_data_str, 0)
+                    raw_tailored = await asyncio.to_thread(
+                        process_batch,
+                        resume_url,
+                        batch_jobs,
+                        user_data_str,
+                        0,
+                        None,
+                        tailor_cancel_event,
+                    )
                     batch_job_map = {j.get("job_url"): j for j in batch_jobs}
                     tailored_batch = []
                     for t_item in raw_tailored:
@@ -3691,9 +4066,11 @@ async def _async_apply_pipeline(job_id: str, job_data: dict, log_callback):
                 pw=pw_instance,
                 browser=browser_instance,
                 context=context_instance,
-                page=page_instance
+                page=page_instance,
+                max_applies=daily_remaining_quota,
             )
         finally:
+            tailor_cancel_event.set()
             if not producer_task.done():
                 producer_task.cancel()
                 try:

@@ -33,6 +33,14 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     # Additional dependencies for pdf2image and pytesseract
     poppler-utils \
     tesseract-ocr \
+    # Local pdflatex toolchain for offline resume PDF compilation (Resume0-3 templates)
+    texlive-latex-base \
+    texlive-latex-recommended \
+    texlive-latex-extra \
+    texlive-fonts-recommended \
+    texlive-fonts-extra \
+    texlive-lang-english \
+    cm-super \
     && rm -rf /var/lib/apt/lists/*
 
 COPY requirements.txt .
