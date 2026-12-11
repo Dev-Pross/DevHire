@@ -6,14 +6,14 @@ from typing import Optional, Dict, Any, Tuple
 from config import redis_client
 
 SESSION_TTL_SECONDS = 10800  # 3 hours
-LOCK_TIMEOUT_SECONDS = 30
+LOCK_TIMEOUT_SECONDS = 120  # must outlast a slow model call plus one retry
 MAX_REVISIONS = 3
 
-def compute_session_id(user_id: str, job_desc: str) -> str:
-    """Computes deterministic session ID based on user_id and SHA-256 hash of JD text."""
-    normalized_jd = job_desc.strip().encode("utf-8")
-    jd_hash = hashlib.sha256(normalized_jd).hexdigest()[:16]
-    return f"{user_id}:{jd_hash}"
+def compute_session_id(user_id: str, job_desc: str, resume_url: str) -> str:
+    """Deterministic session ID. Includes the resume, so a new upload never reuses an old result."""
+    jd_hash = hashlib.sha256(job_desc.strip().encode("utf-8")).hexdigest()[:16]
+    resume_hash = hashlib.sha256(str(resume_url).encode("utf-8")).hexdigest()[:12]
+    return f"{user_id}:{jd_hash}:{resume_hash}"
 
 def _session_key(session_id: str) -> str:
     return f"tailor_v2:{session_id}"
@@ -52,6 +52,7 @@ def release_lock(session_id: str) -> bool:
 def save_new_session(
     user_id: str,
     job_desc: str,
+    resume_url: str,
     tailored_json: dict,
     resume_facts: dict,
     template: int = 0
@@ -60,7 +61,7 @@ def save_new_session(
     Persists a new tailor session into Redis. If session already exists with revisions,
     preserves existing session to support deterministic re-entries.
     """
-    session_id = compute_session_id(user_id, job_desc)
+    session_id = compute_session_id(user_id, job_desc, resume_url)
     key = _session_key(session_id)
 
     if not redis_client:

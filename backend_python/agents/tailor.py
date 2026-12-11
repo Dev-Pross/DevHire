@@ -26,6 +26,7 @@ from typing import List, Dict, Any, Optional
 import pymupdf as fitz
 import requests                       # PyMuPDF / HTTP
 from agents.llm_gateway import gemini_gateway, GatewayError
+from agents.resume_grounding import ground_format
 from pydantic import BaseModel, Field, ConfigDict
 from jinja2 import Environment, FileSystemLoader
 
@@ -370,111 +371,54 @@ EXTRACT_INSTRUCTIONS = r"""
 
 """
 
-# ── PASS 2 prompt: atomic facts + JDs → tailored resume (per JD) ──
-# Input is <EXTRACTED_FACTS> (a ResumeFacts JSON), NOT the resume prose. Output is
-# the same `Format` as before, so all downstream code (split, trim, render) is unchanged.
+# ── Tailoring prompt: base resume text + JDs → tailored resume (per JD) ──
+# Input is the raw text of the base resume. Output is `Format`. The rules on truth,
+# results and skills are also enforced in code by agents/resume_grounding.py.
 SYNTHESIZE_INSTRUCTIONS = r"""
 
-    You are an elite, AI-powered ATS Resume Strategist. You are given a CLOSED SET of atomic FACTS about one candidate in <EXTRACTED_FACTS>, plus one or more target Job Descriptions (JDs). For each JD you COMPOSE a tailored resume by writing fresh bullets and summary FROM the facts. You must output a single valid JSON object conforming to the response schema.
+    You are an expert resume writer. <CANDIDATE_RESUME> is the full text of one candidate's resume. For each target Job Description (JD), write a tailored one-page resume using ONLY facts from it. Return one JSON object matching the response schema.
 
-    --- OUTPUT FORMAT ---
+    --- OUTPUT ---
+    1. Plain text in every field. No LaTeX, Markdown or HTML escaping; downstream code does that.
+    2. Return exactly one `tailored_jobs` entry per <JOB_DESCRIPTION>, with `job_index` equal to its JOB number (1-indexed).
 
-    1. RAW TEXT ONLY: Emit plain, human-readable text in every string field. Do NOT escape any characters for LaTeX, Markdown, or HTML (no backslashes before &, %, $, #, _, {{, }}, ~, ^). Downstream code performs all escaping; pre-escaping will corrupt the rendered resume. The only exception is JSON's own required escaping (e.g. \" inside a string).
-    2. EXACT JOB COUNT: Generate exactly N entries in the `tailored_jobs` array, where N equals the number of <JOB_DESCRIPTION> blocks provided. Each entry's `job_index` MUST match its JOB number (1-indexed).
+    --- TRUTH ---
+    3. Every bullet, summary phrase, skill, number and achievement must be stated in the resume. Never add a technology, number, customer, team, adoption claim or outcome that is not there, even if the JD asks for it. If a fact has no number, write it without one.
+       - Keep each number with the thing it measures, and within the same project or job.
+       - Say only what a mechanism really does (e.g. caching cuts repeat calls; schemas validate data).
+       - A missing contact detail or link stays "" or null. No placeholders.
 
-    --- CRITICAL GUARDRAILS (CLOSED-WORLD, ZERO HALLUCINATION) ---
+    --- HEADLINE RESULTS (override every other rule) ---
+    4. A headline result is a number showing real-world outcome, adoption or reliability: users, customers, countries, offers, items generated or processed, success rate, time or cost saved. Counts of stages, services, models, endpoints or chunks are not headline results.
+       - ALL headline results of EVERY project and job must appear in its bullets, for every JD. The JD decides which technology sits beside a result, never whether it appears.
+       - Put them in Bullet 1 and, if needed, Bullet 2. Results joined in one resume sentence (users AND countries) stay together.
+       - Copy numbers exactly, as digits, with "+" and "%" and what they count.
 
-    3. CLOSED-WORLD OVER FACTS: Every bullet, summary phrase, skill, and achievement you output MUST be derivable from the facts in <EXTRACTED_FACTS> and nothing else. You CANNOT introduce any technology, metric, company, title, outcome, or skill that does not appear in the facts.
-       - You MAY combine fragments (action + tech + metric + object + outcome) from the SAME fact into one natural sentence, and reorder/emphasize per the JD.
-       - You MUST NOT merge a metric or tech from one fact onto a DIFFERENT fact's action. Keep each number with the action it came from.
-       - The original resume sentences are NOT provided here — so write each bullet naturally and fresh from the fragments; there is nothing to copy.
-    4. NO PLACEHOLDERS: If a contact detail or link is empty in the facts, keep it empty (""/null). Never invent placeholder text.
+    --- BULLETS ---
+    5. Include each project and each job from the resume exactly once. Projects go only in `projects`, jobs only in `experience`; with no formal employment, `experience` is []. Never duplicate an entry.
+    6. Write fresh bullets that lead with what this JD values:
+       - Bullet 1: 22-28 words (two lines). The headline result plus the system, in this JD's stack, that produced it.
+       - Other bullets: 11-14 words (one line) on architecture, data, reliability or deployment.
+       - Name the JD's required technologies in the bullets of projects that really used them, not only in the skills list. For full stack or frontend roles, at least half the bullets should show frontend work.
+       - {min_per_entry} to {max_per_entry} bullets per entry, at most {max_total_bullets} in total, with the most relevant entries getting the most. Order projects by relevance to the JD.
+       - Vary sentence structure, start each bullet with a different verb, and end each with one period. Never start with the job title.
+       - Never use: Leveraged, Utilized, Spearheaded, Orchestrated, Harnessed, Pioneered, Championed, Results-driven, Proven track record, Passionate.
+       - Describe scrapers as data extraction pipelines and bots as automation services, without changing what they do or who used them.
+    7. `professional_summary`: 2-3 natural sentences, max {max_summary_chars} characters. First who the candidate is for this JD's stack, then concrete proof from the resume.
 
-    --- COMPOSITION (write the bullets) ---
+    --- SKILLS ---
+    8. Choose 20-30 skills from the resume: first every one the JD asks for, then those that support it. Use 4-5 categories: "Languages", "Frontend Development", "Backend & Distributed Systems", "Databases & Cloud", and "AI & LLM".
+       - If the JD involves AI, LLMs, agents, RAG or machine learning, "AI & LLM" is REQUIRED, comes directly after "Languages", and lists all the resume's matching AI skills. Otherwise include it only if useful.
+       - Never place testing or API tools under Frontend.
+       - If the resume has the skill under another spelling (React / React.js, Postgres / PostgreSQL), use the JD's spelling.
+       - `level` is one of "Beginner", "Intermediate", "Advanced", "Expert" and `score` is 0.1-1.0; both reflect proficiency shown in the resume, not relevance.
+    9. `achievements`: only awards, hackathon wins, ranks or scholarships in the resume, as {{ "name", "description" }}. Never certifications. Otherwise [].
 
-    5. COMPOSE EACH BULLET FROM FACTS: For every experience entry and every project entry, write bullets by composing that entry's `facts` into JD-tailored sentences. Each bullet:
-       - draws on one or more facts of THE SAME entry (never another entry's facts);
-       - LEADS with the technology, methodology, or outcome THIS JD emphasizes (chosen from that fact's `tech`/`metric`/`outcome`);
-       - HERO + COMPACT BULLET ARCHITECTURE (VISUAL HARMONY & ARCHITECTURAL DEPTH):
-         * BULLET 1 (THE HERO BULLET): Every project entry (and primary experience entry) MUST lead with a 2-line Hero Bullet of 22 to 28 words (~155 to 195 characters). This bullet MUST showcase the deepest architectural accomplishment, complex system mechanism (e.g. 7-tier transcript waterfall with Whisper/OCR fallbacks, real-time event-driven state sync, deterministic validation pipelines, proxy concurrency), and high-impact result. It must fill two lines cleanly (60% to 90% of line 2) with ZERO single-word orphan wraps.
-         * BULLETS 2 & 3 (COMPACT SUPPORTING BULLETS): Compact single-line bullets of 11 to 14 words (~75 to 95 characters) focusing on performance metrics, database integration, containerization, or production deployment. They must stay strictly on 1 line without wrapping.
-       - ROLE-AWARE STACK BALANCING & CORE STACK PROJECT BINDING:
-         * CORE STACK PROJECT BINDING: Whenever a primary frontend or backend technology required by the target Job Description (e.g. Node.js, TypeScript, React/Next.js, Python, PostgreSQL) is confirmed in the candidate's extracted facts (in skills or projects), it MUST be explicitly named and integrated into the architecture bullets of multi-stack projects (such as BuildFlow or CodePlay). NEVER leave critical JD stack requirements isolated solely to the Technical Skills section while project bullets only mention secondary tools!
-         * FULL STACK / FRONTEND ROLES: When targeting a Full Stack Developer or Frontend Engineer role, at least HALF of the bullets across experience and multi-stack projects MUST foreground frontend engineering (React, Next.js, TypeScript, state management, client portals, UI component architecture, responsive design, API consumption). Never let backend or DevOps drown out frontend when applying for Full Stack!
-         * EXPERIENCE EMPHASIS: In professional experience, highlight end-to-end full-stack delivery, client workflows, and production deployments alongside API integration.
-       - STRICT CAUSAL INTEGRITY (ZERO AI LOGIC BUGS): Every technical accomplishment must adhere to physical engineering causality. NEVER attribute an architectural outcome to an unrelated or inappropriate mechanism.
-         * Caching / Bulk-copy / Ingestion / Queues -> Improves latency, throughput, concurrency, or API inference cost. NEVER claim caching or bulk-copy provides "type-safe database access"!
-         * TypeScript / Prisma / Zod / Pydantic -> Delivers compile-time type safety, schema validation, and contract integrity.
-         * An engineer must immediately recognize that every claim makes architectural sense.
-       - states only what the facts support — surface a metric only if the fact carries one.
-       - SENTENCE STRUCTURE VARIETY: Do NOT follow a rigid formula across bullets. Deliberately rotate across 4 sentence patterns:
-         * Pattern 1 (Impact-First): Quantifiable result or efficiency gain upfront, followed by technical action and tools (e.g. "Cut API response time 35% by rewriting query layer in FastAPI and caching with Redis").
-         * Pattern 2 (Context/Scale-First): Operational scale or problem statement, followed by the solution (e.g. "Handling 10K+ daily event webhooks, built a Celery-Redis queue with exponential backoff").
-         * Pattern 3 (Tech/Architecture-First): Concrete tool + architectural implementation + capability delivered (e.g. "Engineered LangGraph multi-agent pipeline with Pinecone vector search for semantic retrieval").
-         * Pattern 4 (Compound Feature): Technical feature build + secondary business or developer benefit (e.g. "Developed real-time monitoring dashboard in Next.js, eliminating manual status checks for 4 teams").
-       - AI BUZZWORD BLACKLIST: NEVER use formulaic AI clichés or corporate puffery.
-         * FORBIDDEN: "Leveraged", "Utilized", "Spearheaded", "Orchestrated", "Harnessed", "Pioneered", "Championed", "Results-driven", "Proven track record".
-         * PREFERRED: "Built", "Wrote", "Engineered", "Implemented", "Integrated", "Configured", "Refactored", "Deployed", "Migrated", "Resolved".
-       - PROFESSIONAL SYSTEMS REFRAMING: If candidate facts describe scrapers, bots, or raw automation scripts, reframe them using standard distributed systems terminology:
-         * "Scraper / Scraping" -> "Automated data extraction pipeline", "Distributed web crawler", or "Ingestion service". Focus on architecture (concurrency, proxy rotation, queue workers, failure recovery) rather than scraping target sites.
-         * "Bot / Auto-poster" -> "Automated notification/dispatch service", "Event-driven background worker", or "Webhook consumer".
-       Tailor emphasis and ordering to each JD: the same facts should yield visibly different bullets for a backend JD vs a data JD.
-    6. EXACT ENTRY INTEGRITY & STRICT SEPARATION (NO DUPLICATION):
-       - You MUST include each unique experience entry and each unique project entry from <EXTRACTED_FACTS> exactly ONCE.
-       - NEVER duplicate, clone, or loop an experience or project entry to fill bullet budgets.
-       - STRICT SEPARATION: Projects belong exclusively in `projects[]`. Work experience belongs exclusively in `experience[]`. NEVER list projects inside `experience[]`, and never list work experience inside `projects[]`.
-       - The count of `experience` items in `tailored_jobs` MUST strictly equal the count of `experience` items in <EXTRACTED_FACTS>.
-       - If `experience` in facts is empty, output `experience: []`.
-    7. PROFESSIONAL SUMMARY (CONVERSATIONAL, HUMAN & PHILOSOPHY-ALIGNED): Write a natural, human-sounding `professional_summary` (max {max_summary_chars} characters, 2-3 sentences) foregrounding the candidate's core domain match for this JD:
-       - Sentence 1: Engineering identity and primary specialization directly aligned with the JD's stack (e.g. "Full-stack engineer specializing in TypeScript, React, and Node.js production applications").
-       - Sentence 2: Concrete technical depth and architectural proof from candidate facts.
-       - Sentence 3 (Optional): JD Culture & Mindset Hook (CONDITIONAL): If the target JD emphasizes specific engineering values (e.g. AI-assisted development with deterministic validation, developer ownership, UX-first client platforms, resilient distributed systems), and candidate facts contain evidence of this philosophy (e.g. separating deterministic logic from AI, real-time client sync, multi-tier fallbacks), highlight that connection here. NEVER invent workflows absent from facts.
-       CRITICAL: Forbid generic filler phrases like "Passionate and detail-oriented engineer looking to leverage...", "Results-driven professional with a proven track record...", or "Dynamic developer skilled in...". Make it sound like a senior engineer wrote their own elevator pitch.
-    8. CONTENT BUDGET (STRICT):
-       - Total bullet budget across ALL experience + project entries: {max_total_bullets}.
-       - Every entry MUST have at least {min_per_entry} bullets. NEVER give any entry fewer.
-       - No entry may exceed {max_per_entry} bullets.
-       - Structure bullets using the Hero + Compact pattern: Bullet 1 is 22-28 words (~155 to 195 characters, 2 lines); Bullets 2 & 3 are 11-14 words (~75 to 95 characters, 1 line). This ensures the document completely fills the single page with dense, high-signal engineering without 1-word orphan wraps or multi-page spillover.
-       - professional_summary: max {max_summary_chars} characters.
-       - DISTRIBUTE BASED ON ENTRY COUNT:
-         * If total entries (experience + projects) >= 5: keep bullets balanced. Rank entries by JD relevance. Give top-ranked entries {max_per_entry} bullets, lower-ranked entries {min_per_entry} bullets.
-         * If candidate has fewer total entries (e.g. 0 corporate experience), distribute the budget across the EXISTING unique entries by giving them up to {max_per_entry} bullets each. NEVER invent, duplicate, or clone entries to satisfy total bullet counts.
-       - Do NOT try to estimate page fit or self-trim. The rendering system handles page fitting. Your job: fill the budget completely across unique entries and distribute evenly.
+    --- COPY AS WRITTEN ---
+    10. `Role`: the JD's job title. If the JD is generic or names none, use the candidate's own title from the resume, never "General".
+    11. Copy without rewording: name, contact details, links, education, certifications, job title/company/location/date, and project name/href. `href_name` is the link's root domain; prefer a project's own domain over a hosting subdomain. `project_line` is one neutral sentence describing the project.
 
-    --- SKILLS / ACHIEVEMENTS ---
-
-    9. TARGETED SKILL PRUNING & STRICT TAXONOMY (AVOID KITCHEN-SINK SYNDROME):
-       - DO NOT dump every raw skill into the resume. Select strictly between 18 and 22 high-signal skills from `skills_raw` that directly support the target JD stack. Prune secondary, outdated, or unrelated tools so the candidate looks like a focused expert rather than an unfocused buzzword list.
-       - TIER 1 (MANDATORY): Every skill in candidate facts that matches a primary requirement in the target JD (e.g. TypeScript, React.js, Node.js, PostgreSQL, Docker).
-       - TIER 2 (DIRECT ENABLERS): Modern tools directly augmenting the target stack (e.g. Next.js, Prisma ORM, Redis, Tailwind CSS, Git). Drop unrelated or secondary tools (e.g. drop Kafka, NoSQL, or secondary LLM gateways when applying for a Full Stack TypeScript/React/Node.js role).
-       - STRICT CATEGORY TAXONOMY (4 DISTINCT CATEGORIES):
-         * "Languages": 3-5 core languages (e.g. TypeScript, JavaScript (ES6+), Python, SQL).
-         * "Frontend Development": 4-6 modern UI tools (e.g. React.js, Next.js, React Flow, Tailwind CSS, HTML5/CSS3). FORBIDDEN: NEVER place testing/automation tools like Playwright, Jest, Cypress or API tools like Postman here!
-         * "Backend & Distributed Systems": 5-7 core server/infra technologies (e.g. Node.js, Express.js, FastAPI, Redis, Server-Sent Events (SSE), Microservices, Docker, GCP Cloud Run).
-         * "Databases & Cloud": 4-6 database, ORM, and cloud tools (e.g. PostgreSQL, Prisma ORM, Supabase, Neon, AWS, OCI).
-       - Category names MUST NOT have redundant suffixes (e.g. NEVER output both "Backend & Infra" and "Database & Infra" - use "Databases & Cloud").
-       - ZERO HALLUCINATION: You may NEVER invent or introduce technologies not grounded in the facts.
-       - ATS EXACT-SPELLING MIRRORING: If a candidate fact proves experience with a technology (e.g., "React", "K8s", "Postgres", "AWS", "Golang", "Mongo"), and the target Job Description explicitly uses an alternate standard spelling or suffix (e.g., "React.js", "Kubernetes", "PostgreSQL", "Amazon Web Services", "Go", "MongoDB"), you MUST mirror the exact spelling/casing used in the JD across both the skills list and relevant bullet points. This prevents ATS keyword filters from auto-rejecting qualified candidates due to naming syntax.
-       - DUAL KEYWORD COVERAGE: If the JD lists a specific nomenclature (e.g. "React.js") and candidate facts state the core name (e.g. "React"), you may include both forms in the skills category (e.g. "React / React.js") to ensure both ATS algorithmic parsers and human technical interviewers recognize the match.
-    10. SKILL SCORING (proficiency, NOT relevance): For every skill assign `level` ∈ {{"Beginner","Intermediate","Advanced","Expert"}} and `score` ∈ 0.1-1.0 reflecting PROFICIENCY ONLY (0.8-1.0 if used across multiple complex projects/core employment; 0.5-0.7 if mentioned once; default "Intermediate"/0.7 if ambiguous). Express JD-relevance through ordering (rule 9), never by lowering a score.
-    11. ACHIEVEMENTS DEDUPLICATION:
-        - Output achievements ONLY for distinct non-certification honors (hackathon wins, competitive coding ranks, awards, scholarships).
-        - NEVER output an achievement that duplicates any certification in `static_profile.certifications` (e.g. Oracle, AWS, OCI, Azure badges).
-        - If an achievement item duplicates a certification, or if no distinct honors exist, output `achievements: []`.
-        - For valid items, output {{ "name": <short title>, "description": <one concise sentence pitching its relevance for ATS, derived from `raw`> }}.
-
-    --- ROLE TITLE & BULLET ANTI-REPETITION (CRITICAL) ---
-
-    12. TARGET ROLE TITLE (`Role`): Identify the target job title from the job description (e.g. "Senior Backend Engineer", "Technical Business Analyst"). If the job description does not specify an explicit role title or is generic (e.g. says "general", "**MAKE GENERAL RESUME**", or lacks an explicit job title), NEVER output "General". Instead, retain the candidate's existing primary professional title from their experience facts.
-    13. BULLET ANTI-REPETITION & MANDATORY PUNCTUATION:
-        - NEVER robotically prepend or repeat the target job title as a prefix at the start of bullet points (e.g. NEVER start bullets with "Worked as Technical Business Analyst..." or "As a Technical Business Analyst...").
-        - STRICT VERB ANTI-REPETITION (GLOBAL): NEVER reuse the same opening action verb across bullets anywhere in the resume. If one bullet starts with "Built", NO other bullet in the entire resume may start with "Built". Every bullet must open with a unique, authentic engineering verb (e.g. Developed, Architected, Engineered, Implemented, Deployed, Configured, Integrated, Streamlined, Authored, Refactored, Shipped, Automated, Provisioned, Accelerated).
-        - Every bullet MUST be a single complete sentence ending with exactly one period ('.'). NEVER omit the trailing period. Do NOT output double periods or trailing ellipses.
-
-    --- STATIC vs TAILORED FIELDS ---
-
-    14. COPY SKELETON FIELDS VERBATIM from the facts, identical across every job — do NOT rephrase or tailor them: `static_profile` (full name, contact, links, education, certifications); each experience's `title`/`company`/`location`/`date`; each project's `name`/`project_line`/`href`/`href_name`; and every skill NAME. Only the bullet arrays (`experience[].points`, `projects[].points`), `professional_summary`, and skill grouping/scoring are generated.
-
+    Before returning, check each entry against the resume and restore any missing headline result.
 """
 
 def build_prompt(payload: str, jobs: List[str], mode: str = "synthesize", template: int = 0) -> str:
@@ -482,8 +426,7 @@ def build_prompt(payload: str, jobs: List[str], mode: str = "synthesize", templa
 
     mode="extract"  : `payload` is the raw resume text; `jobs` is ignored (Pass 1 is
                       JD-independent). Produces a ResumeFacts request.
-    mode="synthesize": `payload` is the ResumeFacts JSON; JD blocks are appended in the
-                      SAME structure as before so tailor_jobs's split parsing is unchanged.
+    mode="synthesize": `payload` is the raw resume text; one JD block is appended per job.
     """
     if mode == "extract":
         return "\n".join([
@@ -500,17 +443,14 @@ def build_prompt(payload: str, jobs: List[str], mode: str = "synthesize", templa
         max_per_entry=budget["max_per_entry"],
         min_per_entry=budget["min_per_entry"],
         max_summary_chars=budget["max_summary_chars"],
-        min_words_per_bullet=budget.get("min_words_per_bullet", 8),
-        max_words_per_bullet=budget["max_words_per_bullet"],
-        max_words_expanded=budget["max_words_per_bullet"] + 4,
     )
 
     prompt_parts = [
         instructions,
-        "\n## Candidate Facts and Job Descriptions",
-        "<EXTRACTED_FACTS>",
+        "\n## Candidate Resume and Job Descriptions",
+        "<CANDIDATE_RESUME>",
         payload,
-        "</EXTRACTED_FACTS>",
+        "</CANDIDATE_RESUME>",
     ]
 
     # Add each job description in a structured format
@@ -1303,7 +1243,9 @@ def process_batch(
         # Single-pass tailoring directly from raw PDF text:
         # 1 job (from /tailor) -> routes to Groq (single_tailor) with strict structured outputs
         # 2-20 jobs (from apply batch) -> routes to Gemini (tailor) with structured outputs
-        gemini_ans = tailor_jobs(original_txt, [j["job_description"] for j in jobs], template=t_val)
+        jds = [j["job_description"] for j in jobs]
+        gemini_ans = tailor_jobs(original_txt, jds, template=t_val)
+        ground_format(gemini_ans, original_txt, jds, TEMPLATE_BUDGETS.get(t_val, TEMPLATE_BUDGETS[0])["max_per_entry"])
         if hasattr(gemini_ans, "tailored_jobs"):
             for t_item in (gemini_ans.tailored_jobs or []):
                 sanitize_tailored_job(getattr(gemini_ans, "static_profile", None), t_item)
@@ -1398,3 +1340,4 @@ if __name__ == "__main__":
     OUT = "tailored_resumes_batch_kv.json"
     Path(OUT).write_text(json.dumps(run_all(JOBS_JSON, RESUME_URL), indent=2), encoding="utf-8")
     log.info("Done → %s", OUT)
+

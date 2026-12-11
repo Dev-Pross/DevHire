@@ -226,7 +226,7 @@ HireHawk incorporates a fault-tolerant multi-provider LLM Gateway:
 - **Gemini Multi-Key Pool**: Distributes traffic across multiple Google API keys (`GEMINI_API_KEYS`), tracking cooldowns (60s) upon encountering `429 RATE_LIMITED` errors.
 - **Provider Cascading**: Automatically cascades from primary Groq models (`qwen/qwen3.8-27b`) to fallback models (`openai/gpt-oss-120b`) and Pro-tier dedicated Gemini instances.
 - **Strict Schema Enforcement**: Transforms Pydantic schemas into OpenAI/Groq strict-mode schemas (`additionalProperties: false`) and sanitizes double-escaped responses.
-- **Anti-Hallucination Guardrails**: Cross-references every revised bullet point against master `ResumeFacts` extracted during Pass 1.
+- **Anti-Hallucination Guardrails**: `agents/resume_grounding.py` checks every tailored and revised bullet, summary sentence and skill against the base resume text. Unsupported numbers, tools and adoption claims are removed, and dropped headline results are restored.
 
 ---
 

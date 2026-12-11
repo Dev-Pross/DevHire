@@ -18,8 +18,10 @@ from agents.tailor import (
     extract_facts,
     format_from_facts,
     build_raw_fallback_format,
-    rerank_sections_by_jd
+    rerank_sections_by_jd,
+    TEMPLATE_BUDGETS
 )
+from agents.resume_grounding import ground_format
 from agents.tailor_v2_models import (
     TailorV2GenerateRequest,
     TailorV2GenerateResponse,
@@ -39,11 +41,7 @@ from agents.tailor_v2_redis import (
     update_session_json,
     compute_session_id
 )
-from agents.tailor_chat_agent import (
-    extract_sections_for_edit,
-    revise_sections_with_llm,
-    merge_revised_sections
-)
+from agents.tailor_chat_agent import revise_resume
 
 log = logging.getLogger("tailor_v2_routes")
 router = APIRouter(prefix="/tailor/v2", tags=["Tailor V2"])
@@ -53,12 +51,12 @@ router = APIRouter(prefix="/tailor/v2", tags=["Tailor V2"])
 def generate_v2_resume(request: TailorV2GenerateRequest):
     """
     Step 1: Generates initial tailored JSON without compiling to PDF.
-    Checks Redis for an existing session with the same user + JD first.
+    Checks Redis for an existing session with the same user + JD + resume first.
     If cached, returns immediately. Otherwise, extracts text, calls model, and saves to Redis.
     """
     log.info("Tailor v2 generate requested by user: %s (template: %d)", request.user_id, request.template)
     norm_jd = request.job_desc.strip()
-    session_id = compute_session_id(request.user_id, norm_jd)
+    session_id = compute_session_id(request.user_id, norm_jd, str(request.resume_url))
 
     # 0. Redis Cache Check for identical Job Description
     existing_session = get_session(session_id)
@@ -101,6 +99,7 @@ def generate_v2_resume(request: TailorV2GenerateRequest):
     banner_message = None
     try:
         tailored_format = tailor_jobs(original_txt, [norm_jd], template=request.template, is_pro=request.is_pro)
+        ground_format(tailored_format, original_txt, [norm_jd], TEMPLATE_BUDGETS[request.template]["max_per_entry"])
         if hasattr(tailored_format, "tailored_jobs"):
             for tj in (tailored_format.tailored_jobs or []):
                 sanitize_tailored_job(getattr(tailored_format, "static_profile", None), tj)
@@ -120,18 +119,15 @@ def generate_v2_resume(request: TailorV2GenerateRequest):
         else:
             raise HTTPException(status_code=502, detail=f"AI model tailoring failed: {e}")
 
-    # 3. Extract baseline facts for grounding revisions
-    resume_facts = {
-        "candidate_name": getattr(tailored_format.static_profile, "fullname", ""),
-        "experience": [e.model_dump() for e in (tailored_format.tailored_jobs[0].experience if tailored_format.tailored_jobs else [])],
-        "projects": [p.model_dump() for p in (tailored_format.tailored_jobs[0].projects if tailored_format.tailored_jobs else [])],
-        "education": [ed.model_dump() for ed in (tailored_format.static_profile.education or [])]
-    }
+    # 3. Edits are checked against the base resume itself, never against the tailored output,
+    #    which may already have lost facts.
+    resume_facts = {"resume_text": original_txt}
 
     # 4. Save unescaped session to Redis with 3-hour TTL
     session_data = save_new_session(
         user_id=request.user_id,
         job_desc=norm_jd,
+        resume_url=str(request.resume_url),
         tailored_json=tailored_format.model_dump(),
         resume_facts=resume_facts,
         template=request.template
@@ -152,84 +148,74 @@ def generate_v2_resume(request: TailorV2GenerateRequest):
 def revise_v2_resume(request: TailorV2ReviseRequest):
     """
     Step 2: Section-level chat editing.
-    Acquires concurrency lock, consumes atomic credit, executes isolated revise agent,
-    merges updated sections into Redis hash, and returns updated sections.
+    Runs the edit under a per-session lock, checks it against the base resume, and charges
+    one revision only if the resume actually changed.
     """
     session_id = request.session_id
 
-    # 1. Acquire distributed mutex lock
-    if not acquire_lock(session_id, timeout_secs=30):
+    if not acquire_lock(session_id):
         log.warning("Lock contention: revision already running for %s", session_id)
         raise HTTPException(status_code=409, detail="A revision is currently in progress. Please wait.")
 
     try:
-        # 2. Fetch session from Redis
         session = get_session(session_id)
-        if not session:
-            release_lock(session_id)
+        resume_text = (session or {}).get("resume_facts", {}).get("resume_text")
+        if not session or not resume_text:
             raise HTTPException(status_code=410, detail="Tailor session expired or not found. Please regenerate.")
-
-        # 3. Validate user ownership
         if session.get("user_id") != request.user_id:
-            release_lock(session_id)
             raise HTTPException(status_code=403, detail="Unauthorized access to this tailoring session.")
 
         current_format = Format(**session["tailored_json"])
-
-        # 4. Validate all requested section keys against actual format boundaries
         for comment in request.comments:
             is_valid, err_msg = validate_section_key(comment.section_key, current_format)
             if not is_valid:
-                release_lock(session_id)
                 raise HTTPException(status_code=400, detail=f"Invalid section tag '{comment.section_key}': {err_msg}")
 
-        # 5. Atomically consume revision credit
-        ok, remaining = consume_revision_credit(session_id)
-        if not ok:
-            release_lock(session_id)
+        remaining = session["revisions_remaining"]
+        if remaining <= 0:
             raise HTTPException(status_code=429, detail="Revision limit reached (3/3 used). Upgrade or start new session.")
 
-        # 6. Extract targeted section payloads & invoke isolated revision agent
-        tagged_sections = extract_sections_for_edit(current_format, request.comments)
         try:
-            updated_sections = revise_sections_with_llm(
+            result = revise_resume(
+                current=current_format,
+                resume_text=resume_text,
                 job_description=session.get("job_description", ""),
-                resume_facts=session.get("resume_facts", {}),
-                tagged_sections=tagged_sections,
                 comments=request.comments,
+                max_points=TEMPLATE_BUDGETS[session.get("template", 0)]["max_per_entry"],
                 is_pro=request.is_pro
             )
         except Exception as model_err:
-            log.error("Model failure during revise for %s: %s", session_id, model_err)
-            # Automatic rollback on model failure
-            refund_revision_credit(session_id)
+            log.error("Revision failed for %s: %s", session_id, model_err)
             if "FREE_TIER_RATE_LIMIT" in str(model_err) or (not request.is_pro and "429" in str(model_err)):
                 raise HTTPException(
                     status_code=429,
-                    detail="Our AI services are receiving constant pressure and unable to tailor right now. Upgrade to Pro for high-speed dedicated AI."
+                    detail="Our AI services are receiving constant pressure and unable to tailor right now. This attempt was not counted. Upgrade to Pro for high-speed dedicated AI."
                 )
-            raise HTTPException(status_code=502, detail=f"AI section revision failed: {model_err}")
+            raise HTTPException(status_code=502, detail="The AI couldn't make this edit. Please try again. This attempt was not counted.")
 
-        # 7. Merge revisions into current format and persist updated JSON in Redis
-        merged_format = merge_revised_sections(current_format, updated_sections)
-        facts = session.get("resume_facts") or {}
-        new_loc = merged_format.static_profile.location
-        if new_loc and new_loc != facts.get("location"):
-            facts["location"] = new_loc
-
-        _, new_version = update_session_json(session_id, merged_format.model_dump(), updated_facts=facts)
+        version = session["version"]
+        if result.changed:
+            ok, remaining = consume_revision_credit(session_id)
+            if not ok:
+                raise HTTPException(status_code=429, detail="Revision limit reached (3/3 used). Upgrade or start new session.")
+            try:
+                _, version = update_session_json(session_id, result.format.model_dump())
+            except Exception:
+                refund_revision_credit(session_id)
+                raise
 
         return TailorV2ReviseResponse(
-            success=True,
             session_id=session_id,
-            tailored_json=merged_format,
-            updated_sections=updated_sections,
+            changed=result.changed,
+            message=result.message,
+            warnings=result.warnings,
+            tailored_json=result.format,
+            updated_sections=result.updated_sections,
             revisions_remaining=remaining,
-            version=new_version
+            version=version
         )
 
     finally:
-        # Always guarantee lock release
         release_lock(session_id)
 
 

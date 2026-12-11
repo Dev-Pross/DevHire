@@ -109,6 +109,9 @@ class TailorV2ReviseRequest(BaseModel):
 class TailorV2ReviseResponse(BaseModel):
     success: bool = True
     session_id: str
+    changed: bool = Field(..., description="False when the resume is exactly as before; no revision is charged")
+    message: str = Field(..., description="What happened, in words the user can read")
+    warnings: List[str] = Field(default_factory=list, description="Anything asked for but not added, and why")
     updated_sections: Dict[str, Any]
     revisions_remaining: int
     version: int

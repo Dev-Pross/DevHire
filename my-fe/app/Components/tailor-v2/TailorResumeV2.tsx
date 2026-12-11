@@ -326,20 +326,30 @@ export const TailorResumeV2 = () => {
           }
         }
 
+        const warnings: string[] = data.warnings || [];
+        const replyText = data.changed
+          ? [`Updated ${taggedLabels.join(", ")}.`, ...warnings].join(" ")
+          : [...warnings, data.message].join(" ");
+
         // Append AI response to chat stream
         setChatMessages((prev) => [
           ...prev,
           {
             id: `ai_${Date.now()}`,
             sender: "ai",
-            text: `Successfully updated ${taggedLabels.join(", ")}. Factual anchors preserved.`,
+            text: replyText,
             timestamp: "Just now",
             version: newVer,
           },
         ]);
 
         setTaggedItems([]);
-        toast.success("Sections updated successfully!");
+        if (data.changed) {
+          toast.success("Sections updated successfully!");
+        }
+        if (warnings.length > 0 || !data.changed) {
+          toast(warnings[0] || data.message, { icon: "⚠️", duration: 8000 });
+        }
         setTimeout(() => setUpdatedSectionKeys(new Set()), 3500);
       } else if (res.status === 409) {
         toast.error("A revision is already in progress. Please wait a moment.");

@@ -83,7 +83,7 @@ def tailor_resume(request: TailorRequest):
         norm_jd = "**MAKE GENERAL RESUME**" if not raw_desc or raw_desc.lower() == "general" else raw_desc
         
         # Check deterministic Redis cache for identical inputs
-        cache_key = hashlib.sha256(f"{str(request.resume_url or '')}:{norm_jd}:{request.template}".encode("utf-8")).hexdigest()
+        cache_key = hashlib.sha256(f"grounded:{str(request.resume_url or '')}:{norm_jd}:{request.template}".encode("utf-8")).hexdigest()
         cached = _get_cached_tailor_response(cache_key)
         if cached:
             log.info("🎯 Redis Cache HIT for tailoring request (hash=%s)", cache_key[:12])
