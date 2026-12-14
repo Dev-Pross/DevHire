@@ -4,6 +4,7 @@ No network, database or Redis: the model and Redis are replaced with fakes.
 """
 import sys
 import types
+from datetime import date as real_date
 import unittest
 from unittest.mock import patch
 
@@ -158,6 +159,138 @@ class Grounding(unittest.TestCase):
         text = "PROJECTS\nFoo | 2024\n\u2022 Shipped an app used by 500 users in\nthree cities\n\u2022 Built the API with Flask and tests\nEDUCATION\n"
         section = g.entry_sections(["Foo"], text)["Foo"]
         self.assertEqual(g.entry_sentences(section)[0], "Shipped an app used by 500 users in three cities")
+
+
+    def test_company_after_job_title(self):
+        for text in ("EXPERIENCE\nData Analyst - Finbridge, Chennai (Jun 2021 - Feb 2024)\n\u2022 Found billing errors worth $200,000.\nEDUCATION",
+                     "EXPERIENCE\nFinbridge\nData Analyst, Chennai, Jun 2021 - Feb 2024\n\u2022 Found billing errors worth $200,000.\nEDUCATION"):
+            section = g.entry_sections(["Finbridge"], text)["Finbridge"]
+            self.assertEqual(g.entry_sentences(section, text), ["Found billing errors worth $200,000."])
+            self.assertIn("$200,000", str(g.restore_headline_results(["Cleaned data."], section, text, 3)))
+
+
+class OnePage(unittest.TestCase):
+    def overfull(self):
+        fmt = make_format()
+        job = fmt.tailored_jobs[0]
+        for p in job.projects:
+            p.points = [f"Wrote REST endpoints in Node.js part {w}." for w in ("a", "b", "c", "d")] + p.points
+        return fmt
+
+    def test_limits_are_enforced_in_code(self):
+        fmt = self.overfull()
+        job = fmt.tailored_jobs[0]
+        job.skills.append(tailor.SkillCategory(category="Backend tools", values=[
+            tailor.SkillValue(name=n, level="Advanced", score=0.8) for n in ["Redis"] + ["REST APIs"] * 50]))
+        g.ground_format(fmt, RESUME, ["Full stack developer, Redis"], 3)
+        self.assertTrue(all(len(p.points) <= 3 for p in job.projects))
+        self.assertLessEqual(sum(len(c.values) for c in job.skills), g.MAX_SKILLS)
+        self.assertIn("Redis", [v.name for c in job.skills for v in c.values])
+        self.assertIn("18+ users", str(job.projects))
+
+    def test_overflow_trims_bullets_before_shrinking_text(self):
+        import pymupdf
+        job = self.overfull().tailored_jobs[0]
+        job.projects[0].points.insert(0, "Led to 2 job offers and 1 internship.")
+        tiers = []
+
+        def fake_compile(tex):  # spills while more than 5 bullets remain
+            doc = pymupdf.open()
+            doc.new_page()
+            if sum(len(p.points) for p in job.projects) > 5:
+                doc.new_page().insert_text((50, 50), "x\ny\nz")
+            return doc.tobytes()
+
+        real = tailor._tighten_latex
+        with patch.object(tailor, "compile_tex", fake_compile), \
+             patch.object(tailor, "_tighten_latex", lambda tex, tier, t: tiers.append(tier) or real(tex, tier, t)):
+            pdf = tailor.render_resume(make_format().static_profile, job, 0)
+        self.assertEqual(pymupdf.open(stream=pdf, filetype="pdf").page_count, 1)
+        self.assertEqual(max(tiers), 1)  # font and sections untouched
+        self.assertIn("2 job offers", str(job.projects))
+
+    def test_long_history_keeps_every_job_and_drops_projects(self):
+        job = make_format().tailored_jobs[0]
+        job.experience = [tailor.Experience(title="Engineer", company=f"Co{i}", location="Pune", date=f"{2010 + i}",
+                                            points=["Wrote REST endpoints.", "Fixed bugs.", "Added logs."]) for i in range(7)]
+        g.limit_bullets(job, g.length_plan(3, 3, 15))
+        self.assertEqual((len(job.experience), len(job.projects)), (7, 0))
+        self.assertTrue(all(len(e.points) >= 2 for e in job.experience))
+        self.assertLessEqual(sum(len(e.points) for e in job.experience), 15)
+
+    def jobs(self, *dates, title="Nurse"):
+        return [tailor.Experience(title=title, company=f"Co{i}", location="Pune", date=d, points=[]) for i, d in enumerate(dates)]
+
+    def test_years_from_job_dates(self):
+        with patch.object(g, "date") as clock:
+            clock.today.return_value = real_date(2026, 12, 14)
+            for dates, years in ((["Jan 2022 - Present"], 5), (["2018 - 2021"], 3), (["01/2020 \u2013 12/2020"], 1),
+                                 (["Jan 2018 -- Dec 2020", "Jan 2019 - Dec 2021"], 4), (["June 2016 to May 2020"], 4),
+                                 (["May 2025"], 0), ([""], 0)):
+                self.assertAlmostEqual(g.years_of_experience(self.jobs(*dates)), years, places=2, msg=dates)
+            self.assertEqual(g.years_of_experience(self.jobs("Jan 2020 - Present", title="Software Engineer Intern")), 0)
+            text = "EXPERIENCE\nNurse - City Hospital (Jan 2017 - Present)\nEDUCATION\nB.Sc Nursing, Pune College\n2012 - 2016"
+            self.assertAlmostEqual(g.years_in_resume(text), 10, places=2)
+
+    def test_length_follows_experience(self):
+        self.assertEqual([g.length_plan(y, 3, 15)["pages"] for y in (0, 4.9, 5, 12)], [1, 1, 2, 2])
+        self.assertIn("one-page", tailor.build_prompt("No jobs yet", ["Engineer"]))
+        self.assertIn("Up to 5 bullets", tailor.build_prompt("Engineer at X (Jan 2010 - Dec 2022)", ["Engineer"]))
+
+    def test_senior_gets_more_on_recent_jobs_without_weak_bullets(self):
+        job = make_format().tailored_jobs[0]
+        job.projects = []
+        strong = [f"Cut ward costs by {n}%." for n in (11, 12, 13, 14, 15, 16)]
+        job.experience = self.jobs("2008 - 2012", "2012 - 2016", "2016 - 2020", "2020 - 2026")
+        for e in job.experience:
+            e.points = list(strong)
+        job.experience[3].points = strong[:3] + ["Attended meetings.", "Filed papers."]
+        g.limit_bullets(job, g.length_plan(18, 3, 15), "Nurse manager, ward budgets")
+        self.assertEqual([len(e.points) for e in job.experience], [2, 2, 5, 3])
+
+    def render(self, date, *pdfs):
+        """render_resume with a fake compiler that returns PDFs of the given (pages, fill of last page)."""
+        job = make_format().tailored_jobs[0]
+        job.experience = self.jobs(date)
+        job.experience[0].points = ["Ran a ward.", "Led 4 nurses.", "Kept records."]
+        made, sizes = [], list(pdfs)
+
+        def compile_(_tex):
+            pages, fill = sizes.pop(0) if len(sizes) > 1 else sizes[0]
+            doc = tailor.fitz.open()
+            for n in range(pages):
+                page = doc.new_page()
+                page.insert_text((50, page.rect.height * (fill if n == pages - 1 else 0.9)), "x")
+            made.append(pages)
+            return doc.tobytes()
+
+        before = sum(len(e.points) for e in job.experience + job.projects)
+        with patch.object(tailor, "compile_tex", compile_), patch.object(tailor, "_render_tex", lambda *a: ""):
+            pdf = tailor.render_resume(make_format().static_profile, job, 0)
+        with tailor.fitz.open(stream=pdf, filetype="pdf") as doc:
+            return doc.page_count, before - sum(len(e.points) for e in job.experience + job.projects)
+
+    def test_page_rule(self):
+        self.assertEqual(self.render("Jan 2024 - Dec 2025", (2, 0.8), (2, 0.3), (1, 0.9))[0], 1)   # junior: always one
+        self.assertEqual(self.render("Jan 2012 - Dec 2025", (2, 0.6)), (2, 0))                      # senior, page 2 earned
+        pages, cut = self.render("Jan 2012 - Dec 2025", (2, 0.2), (2, 0.1), (1, 0.9))               # a few stray lines
+        self.assertEqual(pages, 1)
+        self.assertGreater(cut, 0)
+        self.assertEqual(self.render("Jan 2012 - Dec 2025", (2, 0.2)), (2, 0))                      # can't fit: nothing lost
+        self.assertEqual(self.render("Jan 2012 - Dec 2025", (3, 0.5), (3, 0.1), (2, 0.9))[0], 2)    # never three
+
+    def test_least_relevant_bullet_goes_first(self):
+        points = ["Streamed status to a React visual editor.", "Wrote a crawler queue.", "Reached 18+ users."]
+        self.assertEqual(g.weakest_bullet(points, "Frontend role: React.js, visual design"), 1)
+        self.assertIsNone(g.weakest_bullet(points[2:], "React"))
+
+    def test_numbers_count_in_a_bullets_favour(self):
+        points = ["Raised releases from monthly to 20 a week.", "Configured build servers."]
+        self.assertEqual(g.weakest_bullet(points, "Finance"), 1)
+
+    def test_customer_as_an_ordinary_word_is_fine(self):
+        self.assertEqual(g.unsupported_reasons("Wrote the customer refund flow.", RESUME), [])
+        self.assertTrue(g.unsupported_reasons("Served paying customers.", RESUME))
 
 
 class Revision(unittest.TestCase):

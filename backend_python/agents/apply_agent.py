@@ -28,13 +28,17 @@ from config import GROQ_API
 from groq import Groq
 import requests
 from config import LINKEDIN_ID, LINKEDIN_PASSWORD
+from agents.easy_apply_form import (
+    FORM_SEL, OVERLAY_SEL, MARK_FORM_JS, STEP_SIGNATURE_JS, FORM_PROBLEMS_JS,
+    SELECT_RESUME_JS, MARK_BAD_EDUCATION_JS, same_school,
+)
 
 client = Groq(
     api_key=GROQ_API,
 )
 model = os.getenv("GROQ_SCOUT_MODEL", "qwen/qwen3.8-27b")
 
-HEADLESS = os.getenv("PLAYWRIGHT_HEADLESS", "true").lower() == "true"
+HEADLESS = os.getenv("PLAYWRIGHT_HEADLESS", "true").lower() == "true" 
 ENABLE_RESUME_TAILORING = True  # Set to True to re-enable Gemini resume tailoring
 
 
@@ -46,6 +50,8 @@ LINKEDIN_LOGIN_URL = "https://www.linkedin.com/login"
 RESUME_FILENAME = "RESUME.pdf"
 RESUME_MIMETYPE = mimetypes.guess_type(RESUME_FILENAME)[0] or "application/pdf"
 SHORT_TO = 8_000
+FIELD_TIMEOUT = 4_000      # longest wait on one form field; Playwright's own default is 30 s
+MAX_STUCK_CLICKS = 3       # clicks on the same step before the form is given up
 
 # Profile settings
 MY_GENERAL_EXPERIENCE = "1"
@@ -104,6 +110,9 @@ class EasyApplyAgent:
         self.active_modal_sel = ".artdeco-modal"
         self._current_resume_payload = None
         self._education_has_unmatched_field = False
+        self._education_delete_tries = 0
+        self._resume_confirmed = False
+        self.failure_reason = ""
         self.candidate_skills = self._extract_candidate_skills()
         self.page.on("filechooser", self._handle_file_chooser)
 
@@ -126,6 +135,56 @@ class EasyApplyAgent:
             log.error(f"File chooser interception failed: {e}")
 
     # ───────────────────────────────────────────────────────
+    async def _mark_form(self) -> dict | None:
+        """Find the Easy Apply form, ignoring other dialogs, and scope all lookups to it."""
+        try:
+            info = await self.page.evaluate(MARK_FORM_JS)
+        except Exception as e:
+            log.debug(f"Form detection failed: {e}")
+            return None
+        if info:
+            self.active_modal_sel = FORM_SEL
+        return info
+
+    async def _read_form(self, script: str, default, *args):
+        """Run one of the form-reading scripts on the marked form."""
+        try:
+            form = self.page.locator(FORM_SEL).first
+            if not await form.count():
+                return default
+            return await form.evaluate(script, *args, timeout=FIELD_TIMEOUT)
+        except Exception as e:
+            log.debug(f"Reading the form failed: {e}")
+            return default
+
+    async def _step_changed(self, before: str, wait_s: float = 4) -> bool:
+        """Did the last click move the form to another step?"""
+        now = ""
+        for _ in range(int(wait_s / 0.5)):
+            await self._mark_form()
+            now = await self._read_form(STEP_SIGNATURE_JS, "")
+            if now and now != before:  # empty means the form is being redrawn
+                return True
+            await asyncio.sleep(0.5)
+        return not now
+
+    async def _confirm_submitted(self, wait_s: float = 12) -> bool:
+        """LinkedIn either says the application was sent or closes the form."""
+        gone = 0
+        for _ in range(int(wait_s / 0.5)):
+            for text in ("Application sent", "Your application was sent", "Application submitted"):
+                if await self.page.get_by_text(text).count():
+                    log.info(f"📨 LinkedIn confirmed: '{text}'")
+                    return True
+            info = await self._mark_form()
+            gone = 0 if info and info["nav"] else gone + 1
+            if gone >= 4:
+                log.info("📨 The form closed after Submit, with no confirmation text seen")
+                return True
+            await asyncio.sleep(0.5)
+        return False
+
+    # ───────────────────────────────────────────────────────
     async def find_and_click_easy_apply(self) -> bool:
         """Better Easy Apply button detection with more selectors and retries"""
         await self.page.wait_for_load_state("domcontentloaded")
@@ -133,13 +192,10 @@ class EasyApplyAgent:
 
         # Smart dismiss of page-load blocking dialogs
         try:
-            blocking_dialogs = await self.page.locator('div[role="dialog"], .artdeco-modal').all()
-            for dlg in blocking_dialogs:
-                if await dlg.is_visible():
-                    log.info("⌨️ Blocking page-load dialog detected. Pressing Escape to dismiss...")
-                    await self.page.keyboard.press("Escape")
-                    await asyncio.sleep(0.5)
-                    break
+            if await self._mark_form():
+                log.info("⌨️ Blocking page-load dialog detected. Pressing Escape to dismiss...")
+                await self.page.keyboard.press("Escape")
+                await asyncio.sleep(0.5)
         except Exception as esc_e:
             log.debug(f"Smart Escape key press failed: {esc_e}")
 
@@ -247,7 +303,7 @@ class EasyApplyAgent:
                             # Strategy 2: JavaScript click
                             if not click_success:
                                 try:
-                                    await self.page.evaluate("(b)=>b.click()", btn)
+                                    await btn.evaluate("b => b.click()")
                                     click_success = True
                                     log.info("✅ Clicked with JavaScript")
                                 except Exception as e3:
@@ -271,30 +327,15 @@ class EasyApplyAgent:
                             await asyncio.sleep(3)
 
                             # --- Evidence-Based Modal Detection ---
-                            modal_selectors = [
-                                "div[role='dialog']",
-                                ".artdeco-modal",
-                                "[aria-labelledby='dialog-header']",
-                                ".jobs-easy-apply-modal"
-                            ]
-                            
                             app_modal_found = False
                             for attempt in range(8):
-                                current_modal = None
-                                # Try to find any visible modal
-                                for modal_sel in modal_selectors:
-                                    try:
-                                        modals = await self.page.locator(modal_sel).all()
-                                        for m in modals:
-                                            if await m.is_visible():
-                                                current_modal = m
-                                                self.active_modal_sel = modal_sel
-                                                break
-                                        if current_modal:
-                                            break
-                                    except:
-                                        continue
-                                
+                                form = await self._mark_form()
+                                if form and form["nav"]:
+                                    log.info(f"✅ Application form found: {form['what']}, {form['fields']} fields")
+                                    app_modal_found = True
+                                    break
+                                current_modal = self.page.locator(FORM_SEL).first if form else None
+
                                 if current_modal:
                                     # We found a modal. Let's gather evidence.
                                     dlg_text = (await current_modal.text_content() or "").lower()
@@ -317,7 +358,7 @@ class EasyApplyAgent:
                                                     try:
                                                         await b.click()
                                                     except:
-                                                        await self.page.evaluate("(b)=>b.click()", b)
+                                                        await b.evaluate("b => b.click()")
                                                     
                                                     # Actively wait for it to disappear
                                                     for _ in range(5):
@@ -343,7 +384,7 @@ class EasyApplyAgent:
                                             try:
                                                 await close_btn.click()
                                             except:
-                                                await self.page.evaluate("(b)=>b.click()", close_btn)
+                                                await close_btn.evaluate("b => b.click()")
                                             await asyncio.sleep(1)
                                         continue # Go to next attempt to find the REAL modal
 
@@ -367,7 +408,7 @@ class EasyApplyAgent:
                                         try:
                                             await target_btn.click()
                                         except:
-                                            await self.page.evaluate("(b)=>b.click()", target_btn)
+                                            await target_btn.evaluate("b => b.click()")
                                         for _ in range(5):
                                             if not await current_modal.is_visible():
                                                 break
@@ -375,7 +416,12 @@ class EasyApplyAgent:
                                         await asyncio.sleep(1)
                                         continue # Go to next attempt
                                         
-                                    # 4. Is it the actual Application Modal?
+                                    # 4. No Next/Submit button yet: give a slow form time to load
+                                    if attempt < 3:
+                                        await asyncio.sleep(1.5)
+                                        continue
+
+                                    # 5. Is it the actual Application Modal?
                                     # We default to True as long as it's not a safety reminder or intermediate resume dialog,
                                     # ensuring high resilience against dynamic copy updates on LinkedIn.
                                     log.info("✅ Verified Application Modal (assumed valid as not a safety/resume intermediate dialog)")
@@ -391,6 +437,8 @@ class EasyApplyAgent:
                             return True
 
                     except Exception as e:
+                        if str(e) == DAILY_LIMIT_REACHED:
+                            raise
                         log.debug(f"Error with button {idx}: {e}")
                         continue
 
@@ -398,6 +446,8 @@ class EasyApplyAgent:
                 log.debug(f"No elements found for selector: {selector}")
                 continue
             except Exception as e:
+                if str(e) == DAILY_LIMIT_REACHED:
+                    raise
                 log.debug(f"Error with selector {selector}: {e}")
                 continue
 
@@ -406,11 +456,9 @@ class EasyApplyAgent:
 
     # ───────────────────────────────────────────────────────
     async def _scroll_modal_bottom(self):
-        await self.page.evaluate(
+        await self._read_form(
             """
-            (selector) => {
-                const modal = document.querySelector(selector);
-                if (!modal) return;
+            modal => {
                 const walker = document.createTreeWalker(modal, NodeFilter.SHOW_ELEMENT);
                 let box = null;
                 while (walker.nextNode()) {
@@ -423,7 +471,7 @@ class EasyApplyAgent:
                 }
                 (box || modal).scrollTop = (box || modal).scrollHeight;
             }
-            """, self.active_modal_sel
+            """, None
         )
         await asyncio.sleep(0.4)
 
@@ -620,6 +668,9 @@ class EasyApplyAgent:
                 for btn in upload_buttons:
                     try:
                         if not await btn.is_visible() or not await btn.is_enabled():
+                            continue
+                        btn_name = f"{await btn.text_content() or ''} {await btn.get_attribute('aria-label') or ''}".lower()
+                        if "cover" in btn_name or "photo" in btn_name:
                             continue
                         
                         log.info(f"Clicking upload button: {(await btn.text_content() or '').strip()}")
@@ -1276,7 +1327,7 @@ class EasyApplyAgent:
                 first_edu = MY_EDUCATION[0]
                 if isinstance(first_edu, dict) and first_edu.get("school"):
                     return first_edu["school"]
-            return "MVGR College of Engineering"
+            return None
 
         if any(word in q for word in ["degree", "graduation", "highest level of education", "education level"]):
             if MY_EDUCATION and isinstance(MY_EDUCATION, list) and len(MY_EDUCATION) > 0:
@@ -1405,10 +1456,21 @@ class EasyApplyAgent:
                     if (tag === 'SELECT' && el.options && el.options.length > 0) {
                         firstOpt = (el.options[0].text || '').trim();
                     }
-                    return { tag, firstOpt };
+                    let group = '';
+                    if (el.type === 'radio' || el.getAttribute('role') === 'radio') {
+                        // A radio's own label is an option ("Yes"); the question belongs to its group
+                        const box = el.closest('fieldset, [role="radiogroup"]');
+                        const ids = (box?.getAttribute('aria-labelledby') || '').split(/\\s+/).filter(Boolean);
+                        group = (box?.querySelector('legend')?.textContent
+                            || ids.map(id => el.getRootNode().querySelector('#' + CSS.escape(id))?.textContent || '').join(' ')
+                            || box?.getAttribute('aria-label') || '').replace(/\\s+/g, ' ').trim();
+                    }
+                    return { tag, firstOpt, group };
                 }""")
                 tag_name = meta.get("tag", "")
                 placeholder_opt = meta.get("firstOpt", "")
+                if meta.get("group"):
+                    return meta["group"]
             except Exception:
                 pass
 
@@ -1455,7 +1517,7 @@ class EasyApplyAgent:
         try:
             return await element.evaluate("""el => {
                 const ids = (el.getAttribute('aria-labelledby') || '').trim().split(/\\s+/).filter(Boolean);
-                const parts = ids.map(id => document.getElementById(id)?.textContent?.trim() || '').filter(Boolean);
+                const parts = ids.map(id => el.getRootNode().querySelector('#' + CSS.escape(id))?.textContent?.trim() || '').filter(Boolean);
                 return parts.join(' ').trim();
             }""")
         except Exception:
@@ -1633,64 +1695,24 @@ class EasyApplyAgent:
         and clicks 'Delete education' plus the secondary confirmation popup ('Delete' / 'Confirm')
         to unblock application submission.
         """
+        if self._education_delete_tries >= 2:
+            return False
         try:
-            # 1. Look for 'Delete education' buttons
-            del_buttons = await self.page.locator(
-                f"{self.active_modal_sel} button:has-text('Delete education'), "
-                f"button:has-text('Delete education')"
-            ).all()
-
-            if not del_buttons:
+            cards = await self._read_form(MARK_BAD_EDUCATION_JS, [])
+            if not cards:
                 return False
 
-            # Check if triggered by unmatched education flag or validation blockers
-            unmatched_flag = getattr(self, "_education_has_unmatched_field", False)
-
-            # Check if there are incomplete education fields or red required warnings
-            has_error_or_unselected = await self.page.evaluate("""
-                () => {
-                    const pageText = document.body.innerText || '';
-                    if (pageText.includes('This field is required')) return true;
-                    if (pageText.includes('Delete education')) {
-                        const selects = Array.from(document.querySelectorAll('select'));
-                        for (const s of selects) {
-                            const txt = (s.options[s.selectedIndex]?.text || '').toLowerCase();
-                            if (txt.includes('select an option') || s.value === '') return true;
-                            // If a school dropdown has any random college that is not MVGR
-                            const parentText = (s.closest('div')?.innerText || '').toLowerCase();
-                            if ((parentText.includes('school') || parentText.includes('institution') || parentText.includes('university') || parentText.includes('education')) && !txt.includes('mvgr')) return true;
-                        }
-                        const inputs = Array.from(document.querySelectorAll('input[type="text"]'));
-                        for (const i of inputs) {
-                            const txt = (i.value || '').toLowerCase();
-                            if (txt === '') continue;
-                            const parentText = (i.closest('div')?.innerText || '').toLowerCase();
-                            if ((parentText.includes('school') || parentText.includes('institution') || parentText.includes('university') || parentText.includes('education')) && !txt.includes('mvgr')) return true;
-                        }
-                    }
-                    return false;
-                }
-            """)
-
-            if not unmatched_flag and not has_error_or_unselected:
+            bad = [c["index"] for c in cards
+                   if c["missing"] or (c["school"] and not same_school(c["school"], MY_EDUCATION))]
+            if not bad and self._education_has_unmatched_field:
+                bad = [cards[-1]["index"]]
+            if not bad:
                 return False
 
-            log.info("🎓 Incomplete/unmatched education card detected. Scrolling to and clicking 'Delete education'...")
+            self._education_delete_tries += 1
+            log.info(f"🎓 {len(bad)} of {len(cards)} education cards are incomplete or not the candidate's. Deleting them...")
             deleted_any = False
-
-            # Ensure the modal content is scrolled down so the Delete button is accessible
-            try:
-                await self.page.evaluate("""
-                    () => {
-                        const containers = document.querySelectorAll('.artdeco-modal__content, .jobs-easy-apply-modal, div[role="dialog"]');
-                        for (const c of containers) {
-                            c.scrollTop = c.scrollHeight;
-                        }
-                    }
-                """)
-                await asyncio.sleep(0.5)
-            except Exception:
-                pass
+            del_buttons = [self.page.locator(f"{FORM_SEL} [data-hh-edu='{i}']").first for i in reversed(bad)]
 
             for btn in del_buttons:
                 try:
@@ -1706,6 +1728,7 @@ class EasyApplyAgent:
 
                     # 3. Handle secondary confirmation popup ("Are you sure you want to delete...?")
                     confirm_selectors = [
+                        "dialog[open] button:has-text('Delete')",
                         "div[role='dialog'] button:has-text('Delete')",
                         "div[role='alertdialog'] button:has-text('Delete')",
                         ".artdeco-modal button:has-text('Delete')",
@@ -1731,6 +1754,11 @@ class EasyApplyAgent:
                                 break
                         except Exception:
                             continue
+
+                    # Some forms remove the card at once, without asking
+                    left = await self.page.locator(f"{FORM_SEL} button:has-text('Delete education')").count()
+                    if left < len(cards):
+                        deleted_any = True
 
                 except Exception as del_e:
                     log.debug(f"Error clicking delete education button: {del_e}")
@@ -1980,6 +2008,8 @@ Questions:
             return True
         bare = key.split("::", 1)[1] if "::" in key else key
         low = bare.strip().lower()
+        if low in ("search", "search linkedin"):  # LinkedIn's own search box, never a form question
+            return True
         if any(sig in low for sig in ("januaryfebruary", "februarymarch", "20362035", "202620252024", "202520242023")):
             return True
         if not low.startswith("http") and re.search(r"\S{45,}", low):
@@ -2058,12 +2088,21 @@ Questions:
 
 
 
-    async def fill_and_submit_modal(
+    async def fill_and_submit_modal(self, user: dict, resume_payload: FilePayload | None, max_steps: int = 15) -> bool:
+        """Fill in the form step by step and submit it. No single field may hold up the run."""
+        self.page.set_default_timeout(FIELD_TIMEOUT)
+        try:
+            return await self._run_wizard(user, resume_payload, max_steps)
+        finally:
+            self.page.set_default_timeout(30_000)
+
+    async def _run_wizard(
     self,
     user: dict,
     resume_payload: FilePayload | None,
     max_steps: int = 15,
     ) -> bool:
+        stuck_clicks = 0
 
         async def safe_click_modal_button():
             """Safely click Next/Submit buttons within modal only"""
@@ -2187,33 +2226,25 @@ Questions:
         for step in range(max_steps):
             log.info(f"🔄 Wizard step {step + 1}")
             
-            # Fix 1: Re-detect active modal dynamically at the start of each step
-            try:
-                for modal_sel in [".artdeco-modal", "div[role='dialog']", "[aria-labelledby='dialog-header']", ".jobs-easy-apply-modal"]:
-                    modals = await self.page.locator(modal_sel).all()
-                    visible_modals = []
-                    for m in modals:
-                        if await m.is_visible():
-                            visible_modals.append(m)
-                    if visible_modals:
-                        self.active_modal_sel = modal_sel
-                        break
-            except Exception as e:
-                log.debug(f"Dynamic modal detection failed: {e}")
-            
+            # Find the form again: LinkedIn may have redrawn it
+            form = None
+            for _ in range(6):
+                form = await self._mark_form()
+                if form and form["nav"]:
+                    break
+                await asyncio.sleep(0.5)
+            if form:
+                log.info(f"📝 Form: {form['what']}, {form['fields']} fields")
+            else:
+                log.warning("⚠️ Application form not found on this step")
+
             # Check for save dialog at start of each step
             await self._handle_save_dialog()
 
             # Dismiss overlay dialogs if multiple dialogs are visible (e.g. intermediate confirmation popup)
             try:
-                dialog_elements = await self.page.locator('div[role="dialog"], .artdeco-modal').all()
-                visible_dialogs = []
-                for d in dialog_elements:
-                    if await d.is_visible():
-                        visible_dialogs.append(d)
-                
-                if len(visible_dialogs) > 1:
-                    overlay = visible_dialogs[-1]
+                if form and form["overlay"]:
+                    overlay = self.page.locator(OVERLAY_SEL).first
                     log.info("🚨 Multiple dialogs detected. Handling overlay dialog...")
                     btns = await overlay.locator('button').all()
                     for b in btns:
@@ -2235,6 +2266,13 @@ Questions:
             # Try to upload resume directly via hidden inputs
             if resume_payload and not self._resume_uploaded:
                 await self._force_upload_resume(resume_payload)
+            if self._resume_uploaded and not self._resume_confirmed:
+                state = await self._read_form(SELECT_RESUME_JS, "no list", resume_payload["name"] if resume_payload else RESUME_FILENAME)
+                if state in ("selected", "switched"):
+                    self._resume_confirmed = True
+                    log.info(f"📎 Uploaded resume is the one selected ({state})")
+                elif state == "not listed":
+                    log.warning("⚠️ The uploaded resume is not in LinkedIn's resume list")
 
             # --- PASS 1: PRE-SCAN & BATCH UNKNOWNS TO GROQ ---
             try:
@@ -2261,12 +2299,23 @@ Questions:
                         continue
                     role_attr = (await inp.get_attribute("role") or "").lower()
                     is_choice = inp_type == "radio" or role_attr == "radio"
+                    if is_choice and await inp.evaluate("""el => {
+                        const box = el.closest('fieldset, [role="radiogroup"]');
+                        const all = box ? Array.from(box.querySelectorAll('input[type="radio"], [role="radio"]'))
+                            : Array.from(el.getRootNode().querySelectorAll('input[type="radio"]')).filter(r => r.name === el.name);
+                        return all.some(r => r.checked || r.getAttribute('aria-checked') === 'true');
+                    }"""):
+                        continue  # already answered
+                    if inp_type in ("tel", "email"):
+                        continue  # filled from the profile below
                     if is_choice or await inp.is_visible():
                         q_text = await self._get_question_text(inp)
                         if q_text and q_text != "Unknown question":
                             # Prevent filenames (like resumes) from being treated as questions
                             q_lower = q_text.lower()
                             if ".pdf" in q_lower or ".doc" in q_lower:
+                                continue
+                            if not is_choice and ("phone number" in q_lower or "mobile phone" in q_lower):
                                 continue
 
                             meta = await inp.evaluate("""el => {
@@ -2285,7 +2334,7 @@ Questions:
                                     for (const r of radios) {
                                         let txt = '';
                                         if (r.id) {
-                                            const lb = document.querySelector(`label[for="${CSS.escape(r.id)}"]`);
+                                            const lb = r.getRootNode().querySelector(`label[for="${CSS.escape(r.id)}"]`);
                                             if (lb) txt = (lb.textContent || '').trim();
                                         }
                                         if (!txt) {
@@ -2358,7 +2407,7 @@ Questions:
                         if current_value and current_value.strip() and current_value.strip() not in ["", "Select an option", "Please make a selection", "Choose"]:
                             if is_edu_field:
                                 # For school: if it's not the user's authentic school, treat it as bogus and trigger deletion
-                                if any(w in question.lower() for w in ["school", "university", "college", "institution", "education", "academic"]) and "mvgr" not in current_value.lower():
+                                if any(w in question.lower() for w in ["school", "university", "college", "institution", "education", "academic"]) and not same_school(await root.evaluate("el => el.options[el.selectedIndex]?.text || el.value"), MY_EDUCATION):
                                     log.warning(f"⚠️ School dropdown has bogus college '{current_value}'. Triggering education deletion!")
                                     self._education_has_unmatched_field = True
                                 else:
@@ -2371,7 +2420,7 @@ Questions:
                         current_text = (await root.text_content() or "").strip().lower()
                         if current_text not in ("", "select an option", "select", "choose", "please make a selection"):
                             if is_edu_field:
-                                if any(w in question.lower() for w in ["school", "university", "college", "institution", "education", "academic"]) and "mvgr" not in current_text:
+                                if any(w in question.lower() for w in ["school", "university", "college", "institution", "education", "academic"]) and not same_school(current_text, MY_EDUCATION):
                                     log.warning(f"⚠️ Combobox has bogus college '{current_text}'. Triggering education deletion!")
                                     self._education_has_unmatched_field = True
                                 else:
@@ -2473,14 +2522,13 @@ Questions:
                                     match_found = True
                                     break
                         elif any(w in q_lower for w in ["school", "university", "college", "institution", "education", "academic"]):
-                            for opt in options_data:
-                                txt = opt["text"]
-                                # STRICT: Only match the candidate's actual institution or unlisted/other! NEVER match generic words like "engineering" or "technology"!
-                                if any(s in txt for s in ["mvgr", "maharajah", "polytechnic", "other", "not listed", "unlisted"]):
-                                    await root.select_option(index=opt["index"])
-                                    log.info(f"🎓 Selected authentic school option '{txt}'")
-                                    match_found = True
-                                    break
+                            # Only the candidate's own school, else "Other". Never a similar-looking one.
+                            opt = next((o for o in options_data if same_school(o["text"], MY_EDUCATION, strict=True)), None) \
+                                or next((o for o in options_data if re.search(r"\bother\b|not listed|unlisted", o["text"])), None)
+                            if opt:
+                                await root.select_option(index=opt["index"])
+                                log.info(f"🎓 Selected school option '{opt['text']}'")
+                                match_found = True
 
                     # If this is an education field and still no authentic match was found, flag it!
                     if is_edu_field and not match_found:
@@ -2988,6 +3036,8 @@ Questions:
             await asyncio.sleep(1)
 
             # Safe button click
+            await self._mark_form()
+            step_before = await self._read_form(STEP_SIGNATURE_JS, "")
             label, clicked = await safe_click_modal_button()
             
             if not clicked:
@@ -3003,14 +3053,34 @@ Questions:
 
             # Only mark as success if "Submit application" was clicked (final submission)
             if "submit application" in label:
-                log.info("🎉 Application submitted successfully!")
-                await asyncio.sleep(2)  # Wait to ensure submission completes
-                return True
+                if await self._confirm_submitted():
+                    log.info("🎉 Application submitted successfully!")
+                    if not self._resume_uploaded:
+                        log.warning("⚠️ This application went out with LinkedIn's saved resume: the form gave no place to upload the tailored one")
+                    return True
+                problems = await self._read_form(FORM_PROBLEMS_JS, [])
+                if not problems:
+                    self.failure_reason = "LinkedIn did not confirm the application"
+                    log.error("❌ Submit was clicked but LinkedIn did not confirm it, and shows no error")
+                    return False
             
             # If just "Submit" or other buttons, continue to next step
             if any(k in label for k in ("finish", "done")):
                 log.info("🎉 Application completed!")
                 return True
+
+            # Did the form move on? If not, say why instead of clicking until the step limit.
+            if not step_before or await self._step_changed(step_before):
+                stuck_clicks = 0
+                continue
+            stuck_clicks += 1
+            problems = await self._read_form(FORM_PROBLEMS_JS, [])
+            log.warning(f"🧱 '{label}' did not move the form on ({stuck_clicks}/{MAX_STUCK_CLICKS}). Form says: {problems or 'nothing'}")
+            if stuck_clicks >= MAX_STUCK_CLICKS:
+                if self._scouted_unknowns:
+                    raise Exception(f"DEFER_JOB:{json.dumps(self._scouted_unknowns)}")
+                self.failure_reason = f"form not accepted: {problems[0][:90]}" if problems else "form did not move on"
+                return False
 
         log.error("❌ Wizard limit reached without submission")
         if self._scouted_unknowns:
@@ -3029,6 +3099,11 @@ Questions:
         self._location_filled = False
         self._scouted_unknowns.clear()
         self._chooser_registered = False
+        self._field_attempts.clear()
+        self._education_has_unmatched_field = False
+        self._education_delete_tries = 0
+        self._resume_confirmed = False
+        self.failure_reason = ""
         self.active_modal_sel = ".artdeco-modal"
         log.info("🔄 Agent state reset for new job")
 
@@ -3527,7 +3602,7 @@ async def main(
                     failed.append(url)
                     log.warning(f"❌ Job {idx} application failed")
 
-                emit(success, url, company_name)
+                emit(success, url, company_name, agent.failure_reason)
             except Exception as e:
                 if str(e).startswith("DEFER_JOB:"):
                     # We hit an unknown question

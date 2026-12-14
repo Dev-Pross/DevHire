@@ -11,6 +11,7 @@ plain text matching against the extracted base resume. No model calls.
 
 import logging
 import re
+from datetime import date
 from typing import Dict, List, Optional, Set, Tuple
 
 log = logging.getLogger("resume_grounding")
@@ -69,7 +70,7 @@ KNOWN_TECH = {
 # Claims about scale or adoption that need the same words in the resume.
 _CLAIM_PATTERNS = [re.compile(p, re.I) for p in (
     r"\b(hundreds|thousands|millions|billions|dozens)\b",
-    r"\badoption\b", r"\bcustomers?\b", r"\benterprises?\b", r"\bstakeholders?\b", r"\brevenue\b",
+    r"\badoption\b", r"\bcustomers\b", r"\benterprises?\b", r"\bstakeholders?\b", r"\brevenue\b",
     r"\brecruit(?:ers?|ing)\b", r"\bdepartments?\b", r"\bcompany-wide\b", r"\bindustry-leading\b",
     r"\baward-winning\b", r"\bfortune \d+\b", r"\binternal (?:\w+ )?(?:teams?|users?)\b",
     r"\b(?:recruiting|sales|support|business|client|cross-functional) teams?\b",
@@ -197,7 +198,7 @@ def unsupported_reasons(text: str, resume_text: str, entry_text: Optional[str] =
     source = _clean(resume_text).lower()
     for pattern in _CLAIM_PATTERNS:
         m = pattern.search(_clean(text))
-        if m and not re.search(r"\b" + re.escape(m.group(0).lower()) + r"\b", source):
+        if m and not re.search(r"\b" + re.escape(m.group(0).lower().rstrip("s")) + r"s?\b", source):
             reasons.append(f"claim '{m.group(0)}'")
     return reasons
 
@@ -208,6 +209,10 @@ _SECTION_HEADER_RE = re.compile(
     r"^\W*(?:(?:key|personal|academic|selected|notable|technical|professional|work|core)\s+)?"
     r"(?:projects?|experience|employment|internships?|education|certifications?|certificates|skills|"
     r"achievements|awards|honou?rs|publications|summary|languages|interests|hobbies|extracurricular.*)\W*$", re.I)
+
+
+_BULLET_RE = re.compile(r"^[\u2022\u25cf\u25aa\u25e6\u2023\u00b7*]\s*|^-\s+")
+_DATE_RE = re.compile(r"\b(?:19|20)\d{2}\b")
 
 
 def _entry_key(name: str) -> str:
@@ -222,12 +227,20 @@ def entry_sections(names: List[str], resume_text: str) -> Dict[str, str]:
         key = _entry_key(name)
         if len(key) < 2:
             continue
-        for i, line in enumerate(lines):
+
+        def heading(i: int, anywhere: bool) -> bool:
+            line = lines[i].strip()
+            if i in starts or not line or line.endswith(".") or _BULLET_RE.match(line) or len(without_urls(line)) >= 140:
+                return False
             norm_line = _norm(re.sub(r"^\W+", "", line))
-            if i not in starts and norm_line.startswith(key) and not re.match(r"[a-z0-9]", norm_line[len(key):] or " "):
-                if len(without_urls(line)) < 140 and not line.rstrip().endswith("."):
-                    starts[i] = name
-                    break
+            if anywhere:  # "Data Analyst - Finbridge, Chennai (2021 - 2024)"
+                dated = any(_DATE_RE.search(l) for l in lines[i:i + 2])
+                return dated and _has_phrase(key, norm_line)
+            return norm_line.startswith(key) and not re.match(r"[a-z0-9]", norm_line[len(key):] or " ")
+
+        found = next((i for anywhere in (False, True) for i in range(len(lines)) if heading(i, anywhere)), None)
+        if found is not None:
+            starts[found] = name
     sections = {}
     for i, name in starts.items():
         end = next((j for j in range(i + 1, len(lines)) if j in starts or _SECTION_HEADER_RE.match(lines[j].strip())),
@@ -244,9 +257,12 @@ def entry_sentences(section: str, resume_text: str = "") -> List[str]:
         line = line.strip()
         if not line or line == first_line or re.match(r"^Page \d+( of \d+)?$", line, re.I):
             continue
-        body.append(re.sub(r"^[•●▪◦‣·*]\s*|^-\s+", "\x00", line))
+        body.append(_BULLET_RE.sub("\x00", line))
+    chunks = " ".join(body).split("\x00")
+    if len(chunks) > 1:
+        chunks = chunks[1:]  # text above the first bullet is the job title, dates or location
     out = []
-    for chunk in " ".join(body).split("\x00"):
+    for chunk in chunks:
         for sentence in re.split(r"(?<=[.!?])\s+(?=[A-Z])", chunk):
             sentence = sentence.strip()
             if len(sentence) > 25 and "://" not in sentence:
@@ -392,7 +408,162 @@ def ensure_ai_skills(job, resume_text: str, jd: str, limit: int = 14) -> None:
             return
 
 
+# ── Size limits ────────────────────────────────────────────────────────────
+# The prompt states these too, but models overshoot, and that spills onto a second page.
+
+MAX_SKILLS = 30
+
+
+_JD_FILLER = {"and", "the", "with", "for", "from", "that", "this", "you", "your", "our", "are", "will", "have", "who",
+              "work", "working", "team", "teams", "experience", "years", "role", "build", "building", "using", "across"}
+
+
+def _jd_words(text: str) -> Set[str]:
+    words = re.findall(r"[a-z][a-z0-9+#]{2,}", re.sub(r"\.js\b", "", text.lower()))
+    return {w.rstrip("s") for w in words} - {w.rstrip("s") for w in _JD_FILLER}
+
+
+def weakest_bullet(points: List[str], jd: str = "") -> Optional[int]:
+    """Index of the bullet to lose first: no headline result, then least use to the JD, then last.
+    Any other number counts in a bullet's favour.
+
+    None if every bullet carries a headline result.
+    """
+    wanted = _jd_words(jd)
+    spare = [i for i, b in enumerate(points) if not headline_results(b.replace("\\", ""))]
+    return min(spare, key=lambda i: (len(_jd_words(points[i]) & wanted) + 2 * bool(_numbers(points[i])), -i)) if spare else None
+
+
+# ── Length by experience ───────────────────────────────────────────────────
+
+_MONTHS = {m: i for i, m in enumerate("jan feb mar apr may jun jul aug sep oct nov dec".split(), 1)}
+_WHEN = r"(?:([a-z]{3,9})\.?,?\s*|(\d{1,2})\s*[/.]\s*)?((?:19|20)\d{2}|['\u2019]\d{2})"
+_RANGE = re.compile(rf"(?:\b|(?<=['\u2019])){_WHEN}\s*(?:[-\u2013\u2014]+|to|until|till)\s*(?:{_WHEN}|(present|current|now|ongoing|today|date))", re.I)
+_NOT_A_JOB = re.compile(r"\b(intern|internship|trainee|apprentice)\b", re.I)
+_STUDY = re.compile(r"\b(university|college|school|institute|b\.?\s?tech|m\.?\s?tech|b\.?e|b\.?sc|m\.?sc|mba|bachelor|master|diploma|degree|ph\.?d)\b", re.I)
+
+
+def _month_index(month: Optional[str], number: Optional[str], year: str) -> int:
+    y = int(year) if len(year) == 4 else 2000 + int(year[1:])
+    m = _MONTHS.get((month or "")[:3].lower()) or (int(number) if number and 1 <= int(number) <= 12 else 1)
+    return y * 12 + m - 1
+
+
+def _work_ranges(text: str) -> List[Tuple[int, int]]:
+    """(first month, month after the last) of every date range in the text."""
+    today = date.today().year * 12 + date.today().month - 1
+    found = []
+    for m in _RANGE.finditer(text or ""):
+        start = _month_index(m[1], m[2], m[3])
+        if m[7]:
+            end = today + 1
+        else:  # "2018 - 2021" is about three years, "Jan 2018 - Dec 2018" is twelve months
+            end = _month_index(m[4], m[5], m[6]) + bool(m[4] or m[5])
+        end = min(end, today + 1)
+        if start < end:
+            found.append((start, end))
+    return found
+
+
+def _years(ranges: List[Tuple[int, int]]) -> float:
+    months, reached = 0, 0
+    for start, end in sorted(ranges):  # overlapping jobs count once
+        months += max(0, end - max(start, reached))
+        reached = max(reached, end)
+    return months / 12
+
+
+def years_of_experience(jobs) -> float:
+    """Years in work from the job dates. Internships don't count."""
+    return _years([r for e in jobs or [] if not _NOT_A_JOB.search(e.title or "") for r in _work_ranges(e.date)])
+
+
+def years_in_resume(text: str) -> float:
+    """The same from raw resume text, before the jobs have been read out of it."""
+    lines = (text or "").split("\n")
+    ranges = []
+    for i, line in enumerate(lines):
+        if not _STUDY.search(" ".join(lines[max(0, i - 1):i + 1])) and not _NOT_A_JOB.search(line):
+            ranges += _work_ranges(line)
+    return _years(ranges)
+
+
+def length_plan(years: float, per_entry: int, total: int) -> dict:
+    """How long this candidate's resume may be. per_entry and total are the template's one-page limits.
+
+    Two pages are only allowed here; render_resume decides whether the content deserves them.
+    """
+    if years >= 10:
+        return {"pages": 2, "recent": per_entry + 2, "older": 2, "project": per_entry, "total": round(total * 1.8)}
+    if years >= 5:
+        return {"pages": 2, "recent": per_entry + 1, "older": per_entry, "project": per_entry, "total": round(total * 1.3)}
+    return {"pages": 1, "recent": per_entry, "older": per_entry, "project": per_entry, "total": total}
+
+
+RECENT_JOBS = 2
+
+
+def _newest_first(jobs) -> list:
+    last = {id(e): max((r[1] for r in _work_ranges(e.date)), default=0) for e in jobs}
+    return sorted(jobs, key=lambda e: -last[id(e)])
+
+
+def limit_bullets(job, plan: dict, jd: str = "") -> None:
+    # A long work history needs the space: side projects go first. Jobs are never removed (no gaps).
+    while job.experience and job.projects and 2 * len(job.experience + job.projects) > plan["total"]:
+        job.projects = job.projects[:-1]
+    by_date = _newest_first(job.experience)
+    caps = {id(e): plan["recent"] if i < RECENT_JOBS else plan["older"] for i, e in enumerate(by_date)}
+    wanted = _jd_words(jd)
+
+    def cut(e) -> None:
+        i = weakest_bullet(e.points, jd)
+        e.points.pop(-1 if i is None else i)
+
+    for e in job.experience + job.projects:
+        while len(e.points) > caps.get(id(e), plan["project"]):
+            cut(e)
+        # A fourth or fifth bullet has to earn its place: a number, or something the JD asks for.
+        while wanted and len(e.points) > 3:
+            i = weakest_bullet(e.points, jd)
+            if i is None or _numbers(e.points[i]) or _jd_words(e.points[i]) & wanted:
+                break
+            e.points.pop(i)
+
+    # Over the total: thin out projects, then the oldest jobs, to two bullets, then oldest jobs to one.
+    order = [(e, 2) for e in [*reversed(job.projects), *reversed(by_date)]] \
+        + [(e, 1) for e in reversed(by_date[RECENT_JOBS:])]
+    for e, floor in order:
+        while len(e.points) > floor and sum(len(x.points) for x in job.experience + job.projects) > plan["total"]:
+            cut(e)
+
+
+def limit_skills(job, jd: str, limit: int = MAX_SKILLS) -> None:
+    """Drops skills the JD doesn't mention, from the longest categories first."""
+    ai_role = bool(_AI_WORDS.search(jd or ""))
+
+    def spare(c) -> List[int]:
+        if c.category.lower().startswith("languages") or (ai_role and _AI_LABEL.search(c.category)):
+            return []
+        return [i for i, v in enumerate(c.values) if not is_grounded(v.name, jd or "")]
+
+    while sum(len(c.values) for c in job.skills) > limit:
+        choices = [(len(c.values), c, spare(c)) for c in job.skills]
+        choices = [x for x in choices if x[2]]
+        if not choices:
+            break
+        _, category, indexes = max(choices, key=lambda x: x[0])
+        category.values.pop(indexes[-1])
+    job.skills = [c for c in job.skills if c.values]
+
+
 # ── Whole-resume pass ──────────────────────────────────────────────────────
+
+def _same_fact(a: str, b: str) -> bool:
+    """Do two bullets describe the same thing in different words?"""
+    wa, wb = _jd_words(a), _jd_words(b)
+    return len(wa & wb) >= 0.4 * max(1, min(len(wa), len(wb)))
+
 
 def _ground_entry(points: List[str], section: Optional[str], resume_text: str, label: str, max_points: int) -> List[str]:
     kept = []
@@ -404,15 +575,15 @@ def _ground_entry(points: List[str], section: Optional[str], resume_text: str, l
             kept.append(p)
     if section:
         kept = restore_headline_results(kept, section, resume_text, max_points)
-        for s in entry_sentences(section, resume_text):  # never leave an entry thin after dropping
-            if len(kept) >= min(2, max_points):
+        for s in entry_sentences(section, resume_text):  # refill dropped bullets with the candidate's own
+            if len(kept) >= min(max(2, len(points)), max_points):
                 break
-            if s not in kept and len(s) <= 300:
+            if len(s) <= 300 and not any(_same_fact(s, k) for k in kept):
                 kept.append(s)
     return kept
 
 
-def ground_job(job, resume_text: str, jd: str = "", max_points: int = 3) -> None:
+def ground_job(job, resume_text: str, jd: str = "", max_points: int = 3, max_total: int = 15) -> None:
     for entry in job.projects + job.experience:
         entry.points = [tidy(p) for p in entry.points]
     for c in job.skills:
@@ -422,10 +593,13 @@ def ground_job(job, resume_text: str, jd: str = "", max_points: int = 3) -> None
 
     names = [p.name for p in job.projects] + [e.company for e in job.experience]
     sections = entry_sections(names, resume_text)
+    plan = length_plan(years_of_experience(job.experience), max_points, max_total)
     for p in job.projects:
-        p.points = _ground_entry(p.points, sections.get(p.name), resume_text, p.name, max_points)
+        p.points = _ground_entry(p.points, sections.get(p.name), resume_text, p.name, plan["project"])
     for e in job.experience:
-        e.points = _ground_entry(e.points, sections.get(e.company), resume_text, e.company, max_points)
+        e.points = _ground_entry(e.points, sections.get(e.company), resume_text, e.company, plan["recent"])
+
+    limit_bullets(job, plan, jd)
 
     sentences = re.split(r"(?<=[.!?])\s+(?=[A-Z])", job.professional_summary or "")
     job.professional_summary = " ".join(s for s in sentences if not unsupported_reasons(s, resume_text))
@@ -437,10 +611,11 @@ def ground_job(job, resume_text: str, jd: str = "", max_points: int = 3) -> None
             c.values = [v for v in c.values if v.name not in dropped]
     job.skills = [c for c in job.skills if c.values]
     ensure_ai_skills(job, resume_text, jd)
+    limit_skills(job, jd)
 
 
-def ground_format(fmt, resume_text: str, jds: List[str], max_points: int = 3) -> None:
+def ground_format(fmt, resume_text: str, jds: List[str], max_points: int = 3, max_total: int = 15) -> None:
     """Checks every tailored job in place. `job_index` is 1-based into `jds`."""
     for job in fmt.tailored_jobs or []:
         jd = jds[job.job_index - 1] if 0 < job.job_index <= len(jds) else ""
-        ground_job(job, resume_text, jd, max_points)
+        ground_job(job, resume_text, jd, max_points, max_total)

@@ -2,6 +2,7 @@ import base64
 import json
 import logging
 import requests
+import pymupdf as fitz
 from typing import Dict, Any, Optional
 from fastapi import APIRouter, HTTPException, Depends, Query
 from pydantic import HttpUrl
@@ -12,7 +13,7 @@ from agents.tailor import (
     tailor_jobs,
     sanitize_tailored_job,
     escape_pydantic,
-    render_one_page,
+    render_resume,
     Format,
     extract_resume_text_from_bytes,
     extract_facts,
@@ -21,7 +22,7 @@ from agents.tailor import (
     rerank_sections_by_jd,
     TEMPLATE_BUDGETS
 )
-from agents.resume_grounding import ground_format
+from agents.resume_grounding import ground_format, length_plan, years_of_experience
 from agents.tailor_v2_models import (
     TailorV2GenerateRequest,
     TailorV2GenerateResponse,
@@ -99,7 +100,8 @@ def generate_v2_resume(request: TailorV2GenerateRequest):
     banner_message = None
     try:
         tailored_format = tailor_jobs(original_txt, [norm_jd], template=request.template, is_pro=request.is_pro)
-        ground_format(tailored_format, original_txt, [norm_jd], TEMPLATE_BUDGETS[request.template]["max_per_entry"])
+        budget = TEMPLATE_BUDGETS[request.template]
+        ground_format(tailored_format, original_txt, [norm_jd], budget["max_per_entry"], budget["max_total_bullets"])
         if hasattr(tailored_format, "tailored_jobs"):
             for tj in (tailored_format.tailored_jobs or []):
                 sanitize_tailored_job(getattr(tailored_format, "static_profile", None), tj)
@@ -176,12 +178,14 @@ def revise_v2_resume(request: TailorV2ReviseRequest):
             raise HTTPException(status_code=429, detail="Revision limit reached (3/3 used). Upgrade or start new session.")
 
         try:
+            budget = TEMPLATE_BUDGETS[session.get("template", 0)]
+            years = years_of_experience(current_format.tailored_jobs[0].experience) if current_format.tailored_jobs else 0
             result = revise_resume(
                 current=current_format,
                 resume_text=resume_text,
                 job_description=session.get("job_description", ""),
                 comments=request.comments,
-                max_points=TEMPLATE_BUDGETS[session.get("template", 0)]["max_per_entry"],
+                max_points=length_plan(years, budget["max_per_entry"], budget["max_total_bullets"])["recent"],
                 is_pro=request.is_pro
             )
         except Exception as model_err:
@@ -276,19 +280,25 @@ def export_v2_pdf(request: TailorV2ExportRequest):
         escape_pydantic(escaped_format)
         escaped_tj = escaped_format.tailored_jobs[0]
 
-        # Compile through render_one_page (which uses the ENGINES cascade)
-        pdf_bytes = render_one_page(
+        # Compile through render_resume (which uses the ENGINES cascade)
+        pdf_bytes = render_resume(
             escaped_format.static_profile,
             escaped_tj,
-            template,
-            has_experience=bool(escaped_tj.experience)
+            template
         )
 
         if not pdf_bytes:
             raise HTTPException(status_code=500, detail="LaTeX compilation failed across all compile engines.")
 
+        def bullet_count(job): return sum(len(e.points) for e in job.projects + job.experience)
+        trimmed = bullet_count(tj) - bullet_count(escaped_tj)
+
+        with fitz.open(stream=pdf_bytes, filetype="pdf") as doc:
+            pages = "one page" if doc.page_count == 1 else f"{doc.page_count} pages"
+
         base64_pdf = base64.b64encode(pdf_bytes).decode("utf-8")
         return {
+            "notice": f"Left out {trimmed} lower-priority bullet{'s' if trimmed > 1 else ''} to keep your resume to {pages}." if trimmed > 0 else None,
             "success": True,
             "payload": [base64_pdf],
             "media": "application/pdf"

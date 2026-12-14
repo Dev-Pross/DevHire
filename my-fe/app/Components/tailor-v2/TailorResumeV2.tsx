@@ -427,6 +427,7 @@ export const TailorResumeV2 = () => {
         document.body.removeChild(a);
         URL.revokeObjectURL(url);
         toast.success("LaTeX PDF exported successfully!");
+        if (data.notice) toast(data.notice, { duration: 7000 });
         return;
       }
 

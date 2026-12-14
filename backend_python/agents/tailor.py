@@ -26,7 +26,9 @@ from typing import List, Dict, Any, Optional
 import pymupdf as fitz
 import requests                       # PyMuPDF / HTTP
 from agents.llm_gateway import gemini_gateway, GatewayError
-from agents.resume_grounding import ground_format
+from agents.resume_grounding import (
+    ground_format, weakest_bullet, length_plan, years_of_experience, years_in_resume, RECENT_JOBS,
+)
 from pydantic import BaseModel, Field, ConfigDict
 from jinja2 import Environment, FileSystemLoader
 
@@ -92,29 +94,6 @@ TEMPLATE_BUDGETS = {
     },
 }
 
-def _calculate_yoe(experience_list):
-    if not experience_list:
-        return 0
-    import datetime, re
-    current_year = datetime.datetime.now().year
-    min_year = current_year
-    max_year = 0
-    found_any = False
-    
-    for exp in experience_list:
-        date_str = getattr(exp, "date", "")
-        years = [int(y) for y in re.findall(r'\b(19|20)\d{2}\b', date_str)]
-        if years:
-            found_any = True
-            min_year = min(min_year, min(years))
-            max_year = max(max_year, max(years))
-        if "present" in date_str.lower() or "current" in date_str.lower():
-            max_year = current_year
-            
-    if not found_any:
-        return len(experience_list)
-        
-    return max_year - min_year
 # ╰───────────────────────────────────────────────────────────────╯
 
 jinja_env = Environment(
@@ -376,7 +355,7 @@ EXTRACT_INSTRUCTIONS = r"""
 # results and skills are also enforced in code by agents/resume_grounding.py.
 SYNTHESIZE_INSTRUCTIONS = r"""
 
-    You are an expert resume writer. <CANDIDATE_RESUME> is the full text of one candidate's resume. For each target Job Description (JD), write a tailored one-page resume using ONLY facts from it. Return one JSON object matching the response schema.
+    You are an expert resume writer. <CANDIDATE_RESUME> is the full text of one candidate's resume. For each target Job Description (JD), write a tailored {page_goal} resume using ONLY facts from it. Return one JSON object matching the response schema.
 
     --- OUTPUT ---
     1. Plain text in every field. No LaTeX, Markdown or HTML escaping; downstream code does that.
@@ -399,16 +378,19 @@ SYNTHESIZE_INSTRUCTIONS = r"""
     6. Write fresh bullets that lead with what this JD values:
        - Bullet 1: 22-28 words (two lines). The headline result plus the system, in this JD's stack, that produced it.
        - Other bullets: 11-14 words (one line) on architecture, data, reliability or deployment.
-       - Name the JD's required technologies in the bullets of projects that really used them, not only in the skills list. For full stack or frontend roles, at least half the bullets should show frontend work.
-       - {min_per_entry} to {max_per_entry} bullets per entry, at most {max_total_bullets} in total, with the most relevant entries getting the most. Order projects by relevance to the JD.
+       - Name the JD's required skills and tools in the bullets of projects that really used them, not only in the skills list. For full stack or frontend roles, at least half the bullets should show frontend work.
+       - {bullet_rule}
+       - Order jobs newest first and projects by relevance to the JD. A bullet with neither a result nor anything this JD asks for is weak: leave it out rather than fill space.
        - Vary sentence structure, start each bullet with a different verb, and end each with one period. Never start with the job title.
        - Never use: Leveraged, Utilized, Spearheaded, Orchestrated, Harnessed, Pioneered, Championed, Results-driven, Proven track record, Passionate.
        - Describe scrapers as data extraction pipelines and bots as automation services, without changing what they do or who used them.
     7. `professional_summary`: 2-3 natural sentences, max {max_summary_chars} characters. First who the candidate is for this JD's stack, then concrete proof from the resume.
 
     --- SKILLS ---
-    8. Choose 20-30 skills from the resume: first every one the JD asks for, then those that support it. Use 4-5 categories: "Languages", "Frontend Development", "Backend & Distributed Systems", "Databases & Cloud", and "AI & LLM".
-       - If the JD involves AI, LLMs, agents, RAG or machine learning, "AI & LLM" is REQUIRED, comes directly after "Languages", and lists all the resume's matching AI skills. Otherwise include it only if useful.
+    8. Choose up to 30 skills from the resume: first every one the JD asks for, then those that support it. List real skills and tools only. If the resume has fewer, list fewer; never pad with phrases lifted from bullets.
+       - Category names must suit the candidate's profession. Outside software, use the resume's own skill headings (e.g. "Sales", "Clinical Skills", "Analytics", "Tools", "Languages").
+       - For software roles use 4-5 of: "Languages", "Frontend Development", "Backend & Distributed Systems", "Databases & Cloud", "AI & LLM". Skip any that would be empty or a poor fit; data roles may use "Data & Analytics" and "Visualization".
+       - If the JD involves AI, LLMs, agents, RAG or machine learning and the resume has such skills, "AI & LLM" is REQUIRED, comes directly after "Languages", and lists all of them. Otherwise include it only if useful.
        - Never place testing or API tools under Frontend.
        - If the resume has the skill under another spelling (React / React.js, Postgres / PostgreSQL), use the JD's spelling.
        - `level` is one of "Beginner", "Intermediate", "Advanced", "Expert" and `score` is 0.1-1.0; both reflect proficiency shown in the resume, not relevance.
@@ -438,10 +420,18 @@ def build_prompt(payload: str, jobs: List[str], mode: str = "synthesize", templa
         ])
 
     budget = TEMPLATE_BUDGETS.get(template, TEMPLATE_BUDGETS[0])
+    plan = length_plan(years_in_resume(payload), budget["max_per_entry"], budget["max_total_bullets"])
+    if plan["pages"] == 1:
+        page_goal = "one-page"
+        bullet_rule = (f"{budget['min_per_entry']} to {plan['recent']} bullets per entry, at most {plan['total']} in total, "
+                       "with the most relevant entries getting the most.")
+    else:
+        page_goal = "experienced-professional (one to two page)"
+        bullet_rule = (f"Up to {plan['recent']} bullets for each of the {RECENT_JOBS} most recent jobs, up to {plan['older']} for each older job, "
+                       f"2 to {plan['project']} per project, at most {plan['total']} in total. Show scope, ownership and results; keep early jobs brief.")
     instructions = SYNTHESIZE_INSTRUCTIONS.format(
-        max_total_bullets=budget["max_total_bullets"],
-        max_per_entry=budget["max_per_entry"],
-        min_per_entry=budget["min_per_entry"],
+        page_goal=page_goal,
+        bullet_rule=bullet_rule,
         max_summary_chars=budget["max_summary_chars"],
     )
 
@@ -761,29 +751,26 @@ def _render_tex(static_profile, tj, template: int = 0) -> str:
 
 
 def _trim_one(tj) -> bool:
-    """Remove one unit of the LEAST-relevant PROJECT content to reduce height.
+    """Remove the least valuable content to save height. Returns False when nothing is left to trim.
 
-    Projects are ranked most-relevant-first, so we trim from the end: drop the last
-    project's last bullet, and when a project has no bullets left, drop the project.
-    Never touches experience. Returns False when no project content remains to trim.
+    Entries are in order of relevance, so it works from the end: projects before jobs, entries
+    with 3+ bullets before those with 2, and bullets without a headline result before the rest.
+    Whole projects go only after that, and jobs never do.
     """
-    projects = getattr(tj, "projects", None) or []
-    if not projects:
-        return False
-        
-    # Guarantee the last project is never completely dropped
-    if len(projects) == 1:
-        points = getattr(projects[0], "points", None) or []
-        if len(points) <= 1:
-            return False
-
-    last = projects[-1]
-    points = getattr(last, "points", None) or []
-    if len(points) > 1:
-        last.points = points[:-1]        # drop least-relevant bullet of least-relevant project
-    else:
-        tj.projects = projects[:-1]      # drop the whole least-relevant project
-    return True
+    for keep in (2, 1):
+        for entry in [*reversed(tj.projects or []), *reversed(tj.experience or [])]:
+            i = weakest_bullet(entry.points) if len(entry.points) > keep else None
+            if i is not None:
+                entry.points = entry.points[:i] + entry.points[i + 1:]
+                return True
+    if tj.projects and len(tj.projects) + len(tj.experience or []) > 1:
+        tj.projects = tj.projects[:-1]
+        return True
+    for entry in reversed(tj.experience or []):
+        if len(entry.points) > 1:
+            entry.points = entry.points[:-1]
+            return True
+    return False
 
 
 def _tighten_latex(tex: str, tier: int, template: int) -> str:
@@ -1068,40 +1055,84 @@ def sanitize_tailored_job(static_profile, tj):
 
 
 
-def render_one_page(static_profile, tj, template: int = 0, has_experience: bool = False) -> bytes | None:
-    """Render -> compile -> guarantee a SINGLE page (or 2 for experienced).
-    
-    Uses graduated spacing and font reductions instead of trimming content.
+MIN_LAST_PAGE_FILL = 1 / 3   # a second page with less on it than this looks unfinished
+
+
+def render_resume(static_profile, tj, template: int = 0) -> bytes | None:
+    """Render, compile and fit the resume to the length the candidate's experience calls for.
+
+    Under 5 years: one page. From 5 years: a second page only if it is at least a third full,
+    otherwise the content is trimmed back to one. Two-page resumes are never squeezed. On one
+    page the order is: normal layout, slightly tighter bullets, fewer bullets, and only as a
+    last resort tighter sections and a smaller font.
     """
     sanitize_tailored_job(static_profile, tj)
-    max_pages = 2 if has_experience and _calculate_yoe(getattr(tj, "experience", [])) >= 5 else 1
-    
-    pdf = None
-    MAX_TIGHTEN_TIERS = 3
-    
-    for tier in range(MAX_TIGHTEN_TIERS + 1):
-        tex = _render_tex(static_profile, tj, template)
-        tex = _tighten_latex(tex, tier, template)
-        
-        pdf = compile_tex(tex)
+    budget = TEMPLATE_BUDGETS.get(template, TEMPLATE_BUDGETS[0])
+    max_pages = length_plan(years_of_experience(tj.experience), budget["max_per_entry"], budget["max_total_bullets"])["pages"]
+
+    def attempt(tier: int, pages: int) -> tuple[bytes | None, int, int, float]:
+        """Returns (pdf, page count, lines past the allowed pages, how full the last page is)."""
+        pdf = compile_tex(_tighten_latex(_render_tex(static_profile, tj, template), tier, template))
         if not pdf:
-            return None
-            
+            return None, 0, 0, 0.0
         try:
-            doc = fitz.open(stream=pdf, filetype="pdf")
-            pages = doc.page_count
-            doc.close()
+            with fitz.open(stream=pdf, filetype="pdf") as doc:
+                spilled = sum(len(page.get_text().split("\n")) for page in list(doc)[pages:])
+                last = doc[-1]
+                bottom = max((b[3] for b in last.get_text("blocks") if b[4].strip()), default=0)
+                return pdf, doc.page_count, spilled, bottom / last.rect.height
         except Exception as e:
             log.warning("Page-count check failed (%s); accepting compiled PDF as-is", e)
-            return pdf
-            
-        if pages <= max_pages:
-            return pdf
-            
-        log.info("Resume is %d pages (max %d); tightening to tier %d",
-                 pages, max_pages, tier + 1)
-                 
-    log.warning("All spacing tiers exhausted; returning best-effort %d-page PDF", pages)
+            return pdf, pages, 0, 1.0
+
+    def fit(pages: int, pdf: bytes, spilled: int, squeeze: bool) -> tuple[bytes, int]:
+        """Trim until nothing spills past `pages`. Keeps the last good PDF if the compiler fails."""
+        def retry(tier: int) -> None:
+            nonlocal pdf, spilled
+            for _ in range(2):
+                new, _count, over, _fill = attempt(tier, pages)
+                if new:
+                    pdf, spilled = new, over
+                    return
+
+        if spilled:
+            retry(1)
+        for round_no in range(1, 8):
+            if not spilled:
+                break
+            # A bullet is about two lines. Compiling is slow, so trim in proportion to the overflow,
+            # and by more each round in case that estimate was low.
+            if not any([_trim_one(tj) for _ in range(min(4, max(round_no, spilled // 5)))]):
+                break
+            log.info("Resume overflowed by about %d lines; trimmed the weakest bullets", spilled)
+            retry(1)
+        for tier in (2, 3) if squeeze else ():
+            if spilled:
+                retry(tier)
+        return pdf, spilled
+
+    pdf, count, spilled, fill = attempt(0, 1)
+    if not pdf or not spilled:
+        return pdf
+    if max_pages == 1:
+        pdf, spilled = fit(1, pdf, spilled, squeeze=True)
+        if spilled:
+            log.warning("Resume still overflows after trimming and tightening")
+        return pdf
+
+    if count == 2 and fill < MIN_LAST_PAGE_FILL:
+        full = [(e, list(e.points)) for e in [*tj.projects, *tj.experience]]
+        projects = list(tj.projects)
+        one_page, over = fit(1, pdf, spilled, squeeze=False)
+        if not over:
+            return one_page
+        tj.projects = projects  # doesn't fit one page readably, so keep everything on two
+        for entry, points in full:
+            entry.points = points
+        return pdf
+    if count > 2:
+        pdf, spilled = fit(2, pdf, spilled, squeeze=False)
+    log.info("Resume runs to two pages (%d%% of the last one used)", round(fill * 100))
     return pdf
 
 # ╰───────────────────────────────────────────────────────────────╯
@@ -1245,7 +1276,8 @@ def process_batch(
         # 2-20 jobs (from apply batch) -> routes to Gemini (tailor) with structured outputs
         jds = [j["job_description"] for j in jobs]
         gemini_ans = tailor_jobs(original_txt, jds, template=t_val)
-        ground_format(gemini_ans, original_txt, jds, TEMPLATE_BUDGETS.get(t_val, TEMPLATE_BUDGETS[0])["max_per_entry"])
+        budget = TEMPLATE_BUDGETS.get(t_val, TEMPLATE_BUDGETS[0])
+        ground_format(gemini_ans, original_txt, jds, budget["max_per_entry"], budget["max_total_bullets"])
         if hasattr(gemini_ans, "tailored_jobs"):
             for t_item in (gemini_ans.tailored_jobs or []):
                 sanitize_tailored_job(getattr(gemini_ans, "static_profile", None), t_item)
@@ -1276,9 +1308,8 @@ def process_batch(
                               i, i + 1, [t.job_index for t in gemini_ans.tailored_jobs])
                     pdf = None
                 else:
-                    # Render + compile + GUARANTEE one page (trim least-relevant project
-                    # content and recompile on overflow).
-                    pdf = render_one_page(gemini_ans.static_profile, tj, t_val, has_experience=bool(tj.experience))
+                    # Render, compile and fit to the page length this candidate's experience allows.
+                    pdf = render_resume(gemini_ans.static_profile, tj, t_val)
                 if not pdf:
                     if original_pdf:
                         pdf = original_pdf
