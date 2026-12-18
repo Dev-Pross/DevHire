@@ -24,8 +24,8 @@
 % Compact Section Header with non-colliding rule
 \newcommand{\resumesection}[1]{%
     \vspace{10pt}%
-    {\large \textsc{\textbf{#1}}}\par\vspace{3pt}%
-    {\color{mainred}\rule{2cm}{2pt}}\par\vspace{6pt}%
+    {\large \textsc{\textbf{#1}}}\par\nopagebreak\vspace{3pt}%
+    {\color{mainred}\rule{2cm}{2pt}}\par\nopagebreak\vspace{6pt}\nopagebreak%
 }
 
 % Compact Skill Bar
@@ -47,6 +47,7 @@
     \par\vspace{2pt}%
 }
 
+\pagestyle{empty}
 \begin{document}
 
 % ====================================================================

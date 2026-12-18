@@ -423,22 +423,43 @@ def _jd_words(text: str) -> Set[str]:
     return {w.rstrip("s") for w in words} - {w.rstrip("s") for w in _JD_FILLER}
 
 
-def weakest_bullet(points: List[str], jd: str = "") -> Optional[int]:
-    """Index of the bullet to lose first: no headline result, then least use to the JD, then last.
-    Any other number counts in a bullet's favour.
+_CHANGE = re.compile(r"\b(cut|reduc|lower|decreas|shorten|sav|rais|increas|grew|grow|improv|boost|doubl|tripl|speed|sped|accelerat|recover|"
+                     r"exceed|won|win|clos|hir|recruit|led|lead|manag|direct|mentor|coach|supervis|train|retain|kept)\w*\b", re.I)
+_SCALE = re.compile(r"\b(?:used (?:by|in|for|across|daily|weekly)|relied on|depended on|adopted|serving|serves|served|handl\w+|process\w+)\b[^.]*\d|\d[\d,.]*\s*(?:thousand|million|billion|lakh|crore)\b"
+                    r"|\d[\d,.]*[km]?\+?\s+(?:[a-z-]+\s+){1,4}?(?:(?:per|an?|each|every)\s+(?:hour|shift|day|week|month|quarter|term|season|year)|daily|weekly|monthly)\b"
+                    r"|\b(?:deliver|complet|publish|audit|organi[sz]|represent|treat|teach|taught)\w*\s+\d[\d,]*\+?\s+(?:[a-z-]+\s+){0,2}?"
+                    r"(?:projects|papers|articles|accounts|events|campaigns|cases|patients|classes|workshops|audits)\b|\branked\b|\bpercentile\b", re.I)
+_MULTIPLIED = re.compile(r"\b(?:doubled|tripled|quadrupled|halved)\b", re.I)   # a result without a digit
 
-    None if every bullet carries a headline result.
-    """
-    wanted = _jd_words(jd)
-    spare = [i for i, b in enumerate(points) if not headline_results(b.replace("\\", ""))]
-    return min(spare, key=lambda i: (len(_jd_words(points[i]) & wanted) + 2 * bool(_numbers(points[i])), -i)) if spare else None
+
+def is_result(text: str) -> bool:
+    """Does the bullet show an outcome or scale: a headline result, a measured change, people led, real usage?"""
+    text = text.replace("\\", "")
+    return bool(headline_results(text) or _MULTIPLIED.search(text) or (_numbers(text) and (_CHANGE.search(text) or _SCALE.search(text))))
+
+
+def bullet_value(text: str, jd: str = "") -> int:
+    """How much a reader would miss this bullet: results first, then what the JD asks for, then any number."""
+    text = text.replace("\\", "")
+    return 4 * is_result(text) + min(3, len(_jd_words(text) & _jd_words(jd))) + bool(_numbers(text))
+
+
+def weakest_bullet(points: List[str], jd: str = "") -> Optional[int]:
+    """Index of the bullet to lose first (the last one if several are equal). None if every bullet is a result."""
+    spare = [i for i, b in enumerate(points) if not is_result(b)]
+    return min(spare, key=lambda i: (bullet_value(points[i], jd), -i)) if spare else None
+
+
+def least_valuable(points: List[str], jd: str = "") -> int:
+    """Like weakest_bullet, but picks among results when there is nothing else."""
+    return min(range(len(points)), key=lambda i: (bullet_value(points[i], jd), -i))
 
 
 # ── Length by experience ───────────────────────────────────────────────────
 
 _MONTHS = {m: i for i, m in enumerate("jan feb mar apr may jun jul aug sep oct nov dec".split(), 1)}
 _WHEN = r"(?:([a-z]{3,9})\.?,?\s*|(\d{1,2})\s*[/.]\s*)?((?:19|20)\d{2}|['\u2019]\d{2})"
-_RANGE = re.compile(rf"(?:\b|(?<=['\u2019])){_WHEN}\s*(?:[-\u2013\u2014]+|to|until|till)\s*(?:{_WHEN}|(present|current|now|ongoing|today|date))", re.I)
+_RANGE = re.compile(rf"(?:\b|(?<=['\u2019])){_WHEN}\s*(?:[-\u2013\u2014]+|to|until|till)\s*(?:{_WHEN}|((?:till\s+)?(?:present|current|now|ongoing|today|date)))", re.I)
 _NOT_A_JOB = re.compile(r"\b(intern|internship|trainee|apprentice)\b", re.I)
 _STUDY = re.compile(r"\b(university|college|school|institute|b\.?\s?tech|m\.?\s?tech|b\.?e|b\.?sc|m\.?sc|mba|bachelor|master|diploma|degree|ph\.?d)\b", re.I)
 
@@ -449,11 +470,32 @@ def _month_index(month: Optional[str], number: Optional[str], year: str) -> int:
     return y * 12 + m - 1
 
 
+def _plain_dates(text: str) -> str:
+    """Dates with a day or written year first, as _RANGE reads them: "1st Jan 2020" -> "Jan 2020", "2020-01" -> "01/2020"."""
+    text = re.sub(r"\b\d{1,2}(?:st|nd|rd|th)?[\s-]+(?=[a-z]{3,9}\.?,?[\s-]*(?:19|20)\d\d\b)", "", text, flags=re.I)
+    text = re.sub(r"\b([a-z]{3,9})-((?:19|20)\d\d)\b", r"\1 \2", text, flags=re.I)
+    text = re.sub(r"\b(\d{1,2})[/.-](\d{1,2})[/.-]((?:19|20)\d\d)\b",
+                  lambda m: f"{m[2] if int(m[2]) <= 12 else m[1]}/{m[3]}", text)
+    # "2010-12" alone may mean 2010 to 2012, so a year-month needs a second date beside it
+    iso = r"((?:19|20)\d\d)[-/.](0[1-9]|1[0-2])(?:[-/.]\d\d)?"
+    return re.sub(rf"\b{iso}(\s*(?:[-\u2013\u2014]+|to|until|till)\s*)(?:{iso}\b|(?=[a-z]))",
+                  lambda m: f"{m[2]}/{m[1]}{m[3]}" + (f"{m[5]}/{m[4]}" if m[4] else ""), text, flags=re.I)
+
+
+def _job_ranges(text: str) -> List[Tuple[int, int]]:
+    """_work_ranges of a job's own date field, where "Since 2016" and "2016 -" mean it goes on today."""
+    short = re.fullmatch(r"\s*((?:19|20)(\d\d))\s*[-\u2013\u2014]\s*(\d\d)\s*", text or "")
+    if short and int(short[3]) > int(short[2]):  # "2010-12"
+        text = f"{short[1]} - {short[1][:2]}{short[3]}"
+    text = re.sub(r"^\s*(?:since|from)\s+([^-\u2013\u2014]*?\d{4})\s*$", r"\1 - present", text or "", flags=re.I)
+    return _work_ranges(re.sub(r"[-\u2013\u2014]\s*$", "- present", text))
+
+
 def _work_ranges(text: str) -> List[Tuple[int, int]]:
     """(first month, month after the last) of every date range in the text."""
     today = date.today().year * 12 + date.today().month - 1
     found = []
-    for m in _RANGE.finditer(text or ""):
+    for m in _RANGE.finditer(_plain_dates(text or "")):
         start = _month_index(m[1], m[2], m[3])
         if m[7]:
             end = today + 1
@@ -475,7 +517,7 @@ def _years(ranges: List[Tuple[int, int]]) -> float:
 
 def years_of_experience(jobs) -> float:
     """Years in work from the job dates. Internships don't count."""
-    return _years([r for e in jobs or [] if not _NOT_A_JOB.search(e.title or "") for r in _work_ranges(e.date)])
+    return _years([r for e in jobs or [] if not _NOT_A_JOB.search(e.title or "") for r in _job_ranges(e.date)])
 
 
 def years_in_resume(text: str) -> float:
@@ -503,8 +545,8 @@ def length_plan(years: float, per_entry: int, total: int) -> dict:
 RECENT_JOBS = 2
 
 
-def _newest_first(jobs) -> list:
-    last = {id(e): max((r[1] for r in _work_ranges(e.date)), default=0) for e in jobs}
+def newest_first(jobs) -> list:
+    last = {id(e): max((r[1] for r in _job_ranges(e.date)), default=0) for e in jobs}
     return sorted(jobs, key=lambda e: -last[id(e)])
 
 
@@ -512,13 +554,12 @@ def limit_bullets(job, plan: dict, jd: str = "") -> None:
     # A long work history needs the space: side projects go first. Jobs are never removed (no gaps).
     while job.experience and job.projects and 2 * len(job.experience + job.projects) > plan["total"]:
         job.projects = job.projects[:-1]
-    by_date = _newest_first(job.experience)
+    by_date = newest_first(job.experience)
     caps = {id(e): plan["recent"] if i < RECENT_JOBS else plan["older"] for i, e in enumerate(by_date)}
     wanted = _jd_words(jd)
 
     def cut(e) -> None:
-        i = weakest_bullet(e.points, jd)
-        e.points.pop(-1 if i is None else i)
+        e.points.pop(least_valuable(e.points, jd))
 
     for e in job.experience + job.projects:
         while len(e.points) > caps.get(id(e), plan["project"]):
@@ -530,9 +571,10 @@ def limit_bullets(job, plan: dict, jd: str = "") -> None:
                 break
             e.points.pop(i)
 
-    # Over the total: thin out projects, then the oldest jobs, to two bullets, then oldest jobs to one.
-    order = [(e, 2) for e in [*reversed(job.projects), *reversed(by_date)]] \
-        + [(e, 1) for e in reversed(by_date[RECENT_JOBS:])]
+    # Over the total: thin out projects and the oldest jobs first, so recent work keeps its detail.
+    recent, older = by_date[:RECENT_JOBS][::-1], by_date[RECENT_JOBS:][::-1]
+    order = [(e, 2) for e in [*reversed(job.projects), *older]] + [(e, 3) for e in recent] \
+        + [(e, 1) for e in older] + [(e, 2) for e in recent]
     for e, floor in order:
         while len(e.points) > floor and sum(len(x.points) for x in job.experience + job.projects) > plan["total"]:
             cut(e)
@@ -565,7 +607,7 @@ def _same_fact(a: str, b: str) -> bool:
     return len(wa & wb) >= 0.4 * max(1, min(len(wa), len(wb)))
 
 
-def _ground_entry(points: List[str], section: Optional[str], resume_text: str, label: str, max_points: int) -> List[str]:
+def _ground_entry(points: List[str], section: Optional[str], resume_text: str, label: str, max_points: int, jd: str = "") -> List[str]:
     kept = []
     for p in points:
         reasons = unsupported_reasons(p, resume_text, section)
@@ -575,10 +617,21 @@ def _ground_entry(points: List[str], section: Optional[str], resume_text: str, l
             kept.append(p)
     if section:
         kept = restore_headline_results(kept, section, resume_text, max_points)
-        for s in entry_sentences(section, resume_text):  # refill dropped bullets with the candidate's own
+        own = [s for s in entry_sentences(section, resume_text) if len(s) <= 300]
+        # Any other result the AI left out: it takes a free place, or that of a bullet that isn't a result
+        for s in own:
+            if is_result(s) and not _numbers(s) <= _numbers(" ".join(kept)) and not any(_same_fact(s, k) and is_result(k) for k in kept):
+                if len(kept) >= max_points:
+                    i = weakest_bullet(kept, jd)
+                    if i is None:
+                        break
+                    kept.pop(i)
+                kept.append(s)
+        # Refill dropped bullets with the candidate's own, the most valuable first
+        for s in sorted(own, key=lambda s: -bullet_value(s, jd)):
             if len(kept) >= min(max(2, len(points)), max_points):
                 break
-            if len(s) <= 300 and not any(_same_fact(s, k) for k in kept):
+            if not any(_same_fact(s, k) for k in kept):
                 kept.append(s)
     return kept
 
@@ -595,9 +648,9 @@ def ground_job(job, resume_text: str, jd: str = "", max_points: int = 3, max_tot
     sections = entry_sections(names, resume_text)
     plan = length_plan(years_of_experience(job.experience), max_points, max_total)
     for p in job.projects:
-        p.points = _ground_entry(p.points, sections.get(p.name), resume_text, p.name, plan["project"])
+        p.points = _ground_entry(p.points, sections.get(p.name), resume_text, p.name, plan["project"], jd)
     for e in job.experience:
-        e.points = _ground_entry(e.points, sections.get(e.company), resume_text, e.company, plan["recent"])
+        e.points = _ground_entry(e.points, sections.get(e.company), resume_text, e.company, plan["recent"], jd)
 
     limit_bullets(job, plan, jd)
 

@@ -280,11 +280,15 @@ def export_v2_pdf(request: TailorV2ExportRequest):
         escape_pydantic(escaped_format)
         escaped_tj = escaped_format.tailored_jobs[0]
 
+        session = get_session(request.session_id) if request.session_id else None
+        jd = session.get("job_description", "") if session and session.get("user_id") == request.user_id else ""
+
         # Compile through render_resume (which uses the ENGINES cascade)
         pdf_bytes = render_resume(
             escaped_format.static_profile,
             escaped_tj,
-            template
+            template,
+            jd
         )
 
         if not pdf_bytes:

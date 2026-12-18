@@ -32,6 +32,7 @@ from agents.easy_apply_form import (
     FORM_SEL, OVERLAY_SEL, MARK_FORM_JS, STEP_SIGNATURE_JS, FORM_PROBLEMS_JS,
     SELECT_RESUME_JS, MARK_BAD_EDUCATION_JS, same_school,
 )
+from agents.joining_date import asks_availability, asks_joining_date, date_texts, joining_date, notice_days
 
 client = Groq(
     api_key=GROQ_API,
@@ -51,7 +52,7 @@ RESUME_FILENAME = "RESUME.pdf"
 RESUME_MIMETYPE = mimetypes.guess_type(RESUME_FILENAME)[0] or "application/pdf"
 SHORT_TO = 8_000
 FIELD_TIMEOUT = 4_000      # longest wait on one form field; Playwright's own default is 30 s
-MAX_STUCK_CLICKS = 3       # clicks on the same step before the form is given up
+MAX_STUCK_CLICKS = 4       # clicks on the same step before the form is given up
 
 # Profile settings
 MY_GENERAL_EXPERIENCE = "1"
@@ -106,6 +107,7 @@ class EasyApplyAgent:
         self._phone_filled = False
         self._location_filled = False
         self._field_attempts = {}
+        self._date_tries = {}
         self._scouted_unknowns = []
         self.active_modal_sel = ".artdeco-modal"
         self._current_resume_payload = None
@@ -1016,39 +1018,17 @@ class EasyApplyAgent:
         # Motivational/open-ended essay questions ("Why are you interested in joining...") are not notice-period queries
         if any(m in q for m in ("why do you", "why are you", "why would you", "interested in join", "excite", "motivat")):
             return None
-        is_avail_q = any(w in q for w in [
-            "notice", "notice period", "joining date", "date of joining",
-            "expected joining", "earliest joining", "joining within", "joiner",
-            "immediate", "available", "availability",
-            "when can you join", "can you join", "available to join", "able to join",
-            "ready to join", "join immediately", "join within",
-            "start date", "how soon", "takes to join",
-            "take you to join", "how long", "joining timeline", "earliest start",
-            "time to join", "earliest join", "days to start", "days notice",
-            "weeks notice", "months notice"
-        ])
-        if not is_avail_q:
+        if field_type == "text" and asks_joining_date(question_text):
+            return joining_date(self.app_prefs.get("availability"), MY_NOTICE_PERIOD).isoformat()
+        if not asks_availability(question_text):
             return None
 
         avail = self.app_prefs.get("availability", {})
-        np_val = avail.get("notice_period", "immediate")
-        np_days_map = {
-            "immediate": 0,
-            "15_days": 15,
-            "30_days": 30,
-            "60_days": 60,
-            "90_days": 90
-        }
-        try:
-            days = np_days_map.get(np_val, int(float(MY_NOTICE_PERIOD or 0)))
-        except Exception:
-            days = 0
-
-        earliest_date = avail.get("earliest_start_date")
+        days = notice_days(avail, MY_NOTICE_PERIOD)
 
         # Serving notice period question (Yes / No)
         if any(w in q for w in ["serving your notice", "serving notice", "serving a notice", "on notice period", "on notice"]):
-            return "No" if days == 0 else "Yes"
+            return "No"  # having a notice period doesn't mean they have resigned, and the profile doesn't say
 
         # Immediate joiner question (Yes / No)
         if any(w in q for w in ["immediate joiner", "join immediately", "start immediately", "available immediately"]):
@@ -1063,10 +1043,7 @@ class EasyApplyAgent:
 
         # Specific date question
         if any(w in q for w in ["start date", "earliest start date", "date can you start", "date you can start", "which date"]):
-            if earliest_date:
-                return earliest_date
-            from datetime import date, timedelta
-            return (date.today() + timedelta(days=days)).isoformat()
+            return joining_date(avail, MY_NOTICE_PERIOD).isoformat()
 
         # Numeric or days/weeks/months question (skip for binary radio buttons so Groq evaluates "within N days?")
         if field_type != "radio" and (field_type == "number" or any(x in q for x in ["days", "weeks", "months", "how many", "number"])):
@@ -1093,7 +1070,7 @@ class EasyApplyAgent:
         elif days <= 60:
             return "60 days"
         else:
-            return "90 days"
+            return f"{max(days, 90)} days"
 
     def _get_demographics_answer(self, question_text: str, field_type: str = "text") -> str | None:
         """Demographic questions (Gender, Disability, Veteran) answering"""
@@ -1477,8 +1454,8 @@ class EasyApplyAgent:
             methods = [
                 lambda: element.get_attribute("aria-label"),
                 lambda: self._get_aria_labelledby_text(element),
-                lambda: element.get_attribute("placeholder"),
                 lambda: self._get_label_text(element),
+                lambda: element.get_attribute("placeholder"),
                 lambda: self._get_legend_or_fieldset_text(element),
                 lambda: self._get_parent_text(element)
             ]
@@ -1487,7 +1464,8 @@ class EasyApplyAgent:
             for method in methods:
                 try:
                     text = await method()
-                    if text and text.strip():
+                    # "dd/mm/yyyy" says how to write the answer, not what is asked
+                    if text and text.strip() and not re.fullmatch(r"[dmy]+([\s/.-]+[dmy]+)+", text.strip(), re.I):
                         extracted = text.strip()
                         break
                 except Exception:
@@ -1903,7 +1881,7 @@ ANSWERING GUIDELINES:
    - For expected salary questions, compare against expected_amount if "field_type" is "radio" (answer "Yes"/"No" based on candidate expectations), or return expected_amount for text/number fields.
 5. Availability & Notice Period:
    - Check candidate's application_preferences.availability.
-   - Notice period map: immediate = 0 days, 15_days = 15, 30_days = 30, 60_days = 60, 90_days = 90.
+   - notice_period is the candidate's notice ("Immediate" = 0 days). Never state a shorter one.
 6. Work Style & Relocation:
    - Check candidate's application_preferences.work_style (location, willing_to_relocate, preferred_work_modes).
    - Compare walk-in/onsite city requirements against candidate location and willing_to_relocate honestly.
@@ -2580,6 +2558,7 @@ Questions:
                 f"{self.active_modal_sel} input[type='number'], "
                 f"{self.active_modal_sel} input[type='email'], "
                 f"{self.active_modal_sel} input[type='tel'], "
+                f"{self.active_modal_sel} input[type='date'], "
                 f"{self.active_modal_sel} input:not([type]), "
                 f"{self.active_modal_sel} textarea"
             ).all()
@@ -2594,6 +2573,22 @@ Questions:
                     typ = (await inp.get_attribute("type") or "").lower()
                     name = (await inp.get_attribute("name") or "").lower()
                     placeholder = (await inp.get_attribute("placeholder") or "").lower()
+
+                    # Joining date: written the way the field wants it, and another way if it was refused
+                    if typ != "number" and asks_joining_date(question):
+                        tries = self._date_tries.get(question, 0)
+                        if tries and not stuck_clicks:
+                            continue
+                        day = joining_date(self.app_prefs.get("availability"), MY_NOTICE_PERIOD)
+                        texts = date_texts(day, typ, f"{placeholder} {question}")
+                        self._date_tries[question] = tries + 1
+                        await inp.fill(texts[tries % len(texts)])
+                        await inp.press("Tab")  # closes a calendar; Escape could close the whole form
+                        log.info(f"📅 Joining date for '{question}': {texts[tries % len(texts)]}")
+                        continue
+                    if typ == "date":
+                        log.warning(f"⚠️ No answer for the date question '{question}'")
+                        continue
 
                     # Phone number handling - PRIORITY CHECK
                     if (typ == "tel" or 
@@ -3100,6 +3095,7 @@ Questions:
         self._scouted_unknowns.clear()
         self._chooser_registered = False
         self._field_attempts.clear()
+        self._date_tries.clear()
         self._education_has_unmatched_field = False
         self._education_delete_tries = 0
         self._resume_confirmed = False
@@ -3123,6 +3119,23 @@ def normalize_company_name(company_name: str | None) -> str:
     if not company_name:
         return "Unknown company"
     return " ".join(str(company_name).split())
+
+SESSION_LOST = "Session connection lost"
+RECONNECT_MESSAGE = "Your LinkedIn connection has expired. Reconnect LinkedIn on your Profile page, then start again."
+
+
+def is_session_lost(error) -> bool:
+    return SESSION_LOST.lower() in str(error).lower()
+
+
+async def has_session_cookie(context) -> bool:
+    """LinkedIn keeps the sign-in in the li_at cookie: without it every page is the signed-out one."""
+    try:
+        return any(c["name"] == "li_at" for c in await context.cookies(["https://www.linkedin.com"]))
+    except Exception as e:
+        log.warning(f"Could not read cookies: {e}")
+        return True  # unknown: let the page checks decide
+
 
 async def login(page: Page, user_id: str|None, password: str| None) -> bool:
     try:
@@ -3159,6 +3172,9 @@ async def login(page: Page, user_id: str|None, password: str| None) -> bool:
         raise Exception("Stuck on login page - navigation failed")
 
     if "login" not in page.url:
+        if not await has_session_cookie(page.context):
+            log.error("❌ The saved LinkedIn session is signed out (no li_at cookie)")
+            raise Exception(f"{SESSION_LOST} (signed out).")
         log.info("✅ Already logged in")
         return True
 
@@ -3198,10 +3214,10 @@ async def safe_goto(page: Page, url: str, retries: int = 3) -> bool:
         log.info(f"🍪 PRE-NAV cookie check: li_at={'YES' if li_at else '⚠️ MISSING'}, JSESSIONID={'YES' if jsession else '⚠️ MISSING'}, total={len(cookies)}")
         if not li_at:
             log.error("❌ li_at cookie is MISSING before navigation - session was lost!")
-            raise Exception("Session connection lost (cookie missing).")
+            raise Exception(f"{SESSION_LOST} (cookie missing).")
     except Exception as diag_e:
-        if "session connection lost" in str(diag_e):
-            raise diag_e
+        if is_session_lost(diag_e):
+            raise
         log.warning(f"Cookie diagnostic failed: {diag_e}")
 
     for attempt in range(retries):
@@ -3214,12 +3230,12 @@ async def safe_goto(page: Page, url: str, retries: int = 3) -> bool:
             current_url = page.url
             if "/login" in current_url or "signup" in current_url:
                 log.error(f"❌ POST-NAV: redirected to login page! URL={current_url}")
-                raise Exception("Session connection lost (redirected to login).")
+                raise Exception(f"{SESSION_LOST} (redirected to login).")
             
             return True
         except Exception as e:
-            if "session connection lost" in str(e):
-                raise e
+            if is_session_lost(e):
+                raise
             log.warning(f"Navigation attempt {attempt + 1} failed: {e}")
             if attempt < retries - 1:
                 await asyncio.sleep(3)
@@ -3356,7 +3372,7 @@ async def main(
             MY_EXPECTED_CTC = float(parsed["expected_ctc"])
 
         if parsed.get("notice_period") is not None:
-            MY_NOTICE_PERIOD = float(parsed["notice_period"])
+            MY_NOTICE_PERIOD = str(notice_days(parsed))  # may be "30 days", not just a number
 
         # Override/Hydrate from structured application_preferences if present
         app_prefs = parsed.get("application_preferences") or {}
@@ -3382,10 +3398,8 @@ async def main(
 
             # 3. Availability
             avail_prefs = app_prefs.get("availability") or {}
-            np_val = avail_prefs.get("notice_period")
-            if np_val:
-                np_map = {"immediate": "0", "15_days": "15", "30_days": "30", "60_days": "60", "90_days": "90"}
-                MY_NOTICE_PERIOD = np_map.get(np_val, "0")
+            if avail_prefs.get("notice_period"):
+                MY_NOTICE_PERIOD = str(notice_days(avail_prefs))
 
             # 4. Work authorization
             auth_prefs = app_prefs.get("work_authorization") or {}
@@ -3473,6 +3487,9 @@ async def main(
         except Exception as diag_e:
             log.warning(f"Baseline cookie diagnostic failed: {diag_e}")
 
+        # A signed-out state must never replace the saved one
+        if not await has_session_cookie(context):
+            raise Exception(f"{SESSION_LOST} (signed out before applying).")
         try:
             state = await context.storage_state()
             save_linkedin_context(progress_user, dict(state))
@@ -4201,7 +4218,7 @@ async def _async_apply_pipeline(job_id: str, job_data: dict, log_callback):
             log.info("⚠️ Error is not session-related. Keeping LinkedIn session context intact.")
 
         # Reconcile all remaining jobs as failed due to connection loss
-        reconcile_unaccounted("connection lost")
+        reconcile_unaccounted("LinkedIn signed out" if is_session_lost(run_error) else "connection lost")
 
         # Build final partial results
         total_done = len(applied_so_far) + len(failed_so_far)
@@ -4211,7 +4228,12 @@ async def _async_apply_pipeline(job_id: str, job_data: dict, log_callback):
             "total_jobs": total_jobs,
             "success_rate": round(len(applied_so_far) / total_done * 100, 2) if total_done > 0 else 0,
         }
-        log_callback({"progress": 100, "status": "failed", "message": f"Pipeline Aborted! Connection Lost. Applied: {len(applied_so_far)}, Failed: {len(failed_so_far)}"})
+        if is_session_lost(run_error):
+            log_callback({"progress": 100, "status": "failed", "reconnect_linkedin": True,
+                          "error": RECONNECT_MESSAGE,
+                          "message": f"{RECONNECT_MESSAGE} Applied: {len(applied_so_far)}, Not applied: {len(failed_so_far)}"})
+        else:
+            log_callback({"progress": 100, "status": "failed", "message": f"Pipeline Aborted! Connection Lost. Applied: {len(applied_so_far)}, Failed: {len(failed_so_far)}"})
 
         # Update DB to failed status with the partial data
         supabase.table("workflow_sessions").update({

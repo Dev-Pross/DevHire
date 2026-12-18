@@ -8,6 +8,11 @@ import Redis from "ioredis";
 chromium.use(stealth())
 
 const GRACE_PERIOD_MS = 60_000; // 60 seconds before killing browser on disconnect
+// Chrome's screencast always sends frames at CSS-pixel size, ignoring deviceScaleFactor, so a
+// phone (DPR 2-3) gets a third of the pixels it shows and the picture looks blurred. Once the
+// page has been still this long, one full-resolution screenshot replaces the blurred frame.
+const SHARP_FRAME_DELAY_MS = 250;
+const MAX_SHARP_SCALE = 3;
 
 export interface BrowserSession {
     browser: Browser;
@@ -244,12 +249,38 @@ export async function handleBrowser(ws: WebSocket, authUser: string, width: numb
                 format: 'jpeg',
                 maxWidth: Math.round(width * dpr),
                 maxHeight: Math.round(height * dpr),
-                quality: 100,
+                quality: dpr > 1 ? 80 : 100,  // on high-DPI screens these are only seen while moving
                 everyNthFrame: 1
             });
 
+            const sharpScale = Math.min(dpr, MAX_SHARP_SCALE);
+            let changes = 0;
+            let sharpTimer: ReturnType<typeof setTimeout> | null = null;
+            const isShown = () => !!session.ws && session.ws.readyState === session.ws.OPEN && session.activePage === targetPage;
+
+            const sendSharpFrame = async (seen: number) => {
+                if (seen !== changes || !isShown()) return;
+                try {
+                    const { cssVisualViewport: view } = await targetClient.send('Page.getLayoutMetrics');
+                    const shot = await targetClient.send('Page.captureScreenshot', {
+                        format: 'jpeg',
+                        quality: 90,
+                        clip: { x: view.pageX, y: view.pageY, width: view.clientWidth, height: view.clientHeight, scale: sharpScale },
+                    });
+                    // Dropped if the page moved while it was taken: a newer frame is already on screen
+                    if (seen === changes && isShown()) {
+                        session.ws!.send(JSON.stringify({ type: 'frame', data: shot.data, sharp: true }));
+                    }
+                } catch (_) { }
+            };
+
             targetClient.on('Page.screencastFrame', async (frameObj) => {
                 try {
+                    if (sharpScale > 1) {
+                        const seen = ++changes;
+                        if (sharpTimer) clearTimeout(sharpTimer);
+                        sharpTimer = setTimeout(() => void sendSharpFrame(seen), SHARP_FRAME_DELAY_MS);
+                    }
                     // Only push frames to the client if this is the currently active window
                     // and the WebSocket is open
                     if (session.ws && session.ws.readyState === session.ws.OPEN && session.activePage === targetPage) {

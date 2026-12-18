@@ -211,11 +211,12 @@ class OnePage(unittest.TestCase):
 
     def test_long_history_keeps_every_job_and_drops_projects(self):
         job = make_format().tailored_jobs[0]
-        job.experience = [tailor.Experience(title="Engineer", company=f"Co{i}", location="Pune", date=f"{2010 + i}",
+        job.experience = [tailor.Experience(title="Engineer", company=f"Co{i}", location="Pune", date=f"{2010 + i} - {2011 + i}",
                                             points=["Wrote REST endpoints.", "Fixed bugs.", "Added logs."]) for i in range(7)]
         g.limit_bullets(job, g.length_plan(3, 3, 15))
         self.assertEqual((len(job.experience), len(job.projects)), (7, 0))
-        self.assertTrue(all(len(e.points) >= 2 for e in job.experience))
+        self.assertEqual([len(e.points) for e in job.experience][-2:], [3, 3])   # the most recent two
+        self.assertTrue(all(e.points for e in job.experience))
         self.assertLessEqual(sum(len(e.points) for e in job.experience), 15)
 
     def jobs(self, *dates, title="Nurse"):
@@ -229,6 +230,11 @@ class OnePage(unittest.TestCase):
                                  (["May 2025"], 0), ([""], 0)):
                 self.assertAlmostEqual(g.years_of_experience(self.jobs(*dates)), years, places=2, msg=dates)
             self.assertEqual(g.years_of_experience(self.jobs("Jan 2020 - Present", title="Software Engineer Intern")), 0)
+            for dates in ("01 Jan 2020 - 31 Dec 2021", "1st Jan 2020 - 31st Dec 2021", "2020-01 - 2021-12", "01/01/2020 - 31/12/2021",
+                          "1-Jan-2020 - 31-Dec-2021", "2010-12"):
+                self.assertEqual(g.years_of_experience(self.jobs(dates)), 2, dates)
+            for dates in ("Jan 2020 - till date", "Since Jan 2020", "Jan 2020 -", "2020-01 to present"):
+                self.assertEqual(g.years_of_experience(self.jobs(dates)), g.years_of_experience(self.jobs("Jan 2020 - Present")), dates)
             text = "EXPERIENCE\nNurse - City Hospital (Jan 2017 - Present)\nEDUCATION\nB.Sc Nursing, Pune College\n2012 - 2016"
             self.assertAlmostEqual(g.years_in_resume(text), 10, places=2)
 
@@ -277,7 +283,40 @@ class OnePage(unittest.TestCase):
         self.assertEqual(pages, 1)
         self.assertGreater(cut, 0)
         self.assertEqual(self.render("Jan 2012 - Dec 2025", (2, 0.2)), (2, 0))                      # can't fit: nothing lost
+        costly = [(2, 0.2)] * 6 + [(1, 0.9)]
+        self.assertEqual(self.render("Jan 2012 - Dec 2025", *costly), (2, 0))                       # one page would gut it
         self.assertEqual(self.render("Jan 2012 - Dec 2025", (3, 0.5), (3, 0.1), (2, 0.9))[0], 2)    # never three
+
+    def test_what_counts_as_a_result(self):
+        for b in ("Cut API response time from 900 ms to 250 ms.", "Built dashboards used by 120 store managers.", "Built search for 2 million listings.",
+                  "Hired 9 engineers.", "Raised revenue by 30\\%.", "Raised releases from monthly to 20 a week.",
+                  "Doubled monthly sales.", "Treated 35 patients per shift.", "Filed 300 tax returns every season.", "Ranked 1st of 300 sales reps."):
+            self.assertTrue(g.is_result(b), b)
+        for b in ("Split a monolith into 11 microservices.", "Wrote integration tests.", "Built a 6-step fallback chain.", "Used Python 3 and HTML5."):
+            self.assertFalse(g.is_result(b), b)
+
+    def trim_job(self):
+        job = make_format().tailored_jobs[0]
+        job.experience = self.jobs("Jan 2020 - Present", "Jan 2015 - Dec 2019")
+        job.experience[0].points = ["Wrote weekly notes.", "Cut waiting time by 30%.", "Hired 9 nurses."]
+        job.experience[1].points = ["Trained 40 nurses.", "Filed forms."]
+        job.projects = job.projects[:1]
+        job.projects[0].points = ["Built a rota tool used by 200 nurses.", "Added a dark theme."]
+        return job
+
+    def test_least_valuable_goes_first_wherever_it_is(self):
+        job = self.trim_job()
+        cut = []
+        while c := tailor._trim_one(job, "Nurse manager", keep_results=True):
+            cut.append(c[2])
+        self.assertEqual(set(cut), {"Wrote weekly notes.", "Added a dark theme."})   # never a result; recent jobs keep two
+        self.assertEqual(job.experience[0].points, ["Cut waiting time by 30%.", "Hired 9 nurses."])
+
+    def test_result_the_ai_left_out_is_put_back(self):
+        section = "Nurse - City (2019 - 2024)\n\u2022 Cut patient waiting time from 90 to 25 minutes.\n\u2022 Filed the weekly ward reports on time.\n"
+        kept = g._ground_entry(["Filed the weekly ward reports on time.", "Filed the weekly ward reports."], section, section, "City", 2)
+        self.assertIn("Cut patient waiting time from 90 to 25 minutes.", kept)
+        self.assertEqual(len(kept), 2)
 
     def test_least_relevant_bullet_goes_first(self):
         points = ["Streamed status to a React visual editor.", "Wrote a crawler queue.", "Reached 18+ users."]

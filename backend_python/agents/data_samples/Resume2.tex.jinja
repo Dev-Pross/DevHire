@@ -17,13 +17,13 @@
 
 % Section formatting with clean blue title and underline
 \newcommand{\cvsection}[1]{%
-  \vspace{5pt}%
-  {\noindent\fontsize{10.5pt}{13pt}\selectfont\textbf{\textcolor{cvblue}{\uppercase{#1}}}}\\[-4pt]%
-  {\color{cvblue}\rule{\linewidth}{0.6pt}}\\[3.5pt]%
+  % Near the bottom of a page, start the section on the next one
+  \par\vskip 0pt plus 70pt\penalty-200\vskip 0pt plus -70pt\vspace{5pt}%
+  {\noindent\fontsize{10.5pt}{13pt}\selectfont\textbf{\textcolor{cvblue}{\uppercase{#1}}}}\\*[-4pt]%
+  {\color{cvblue}\rule{\linewidth}{0.6pt}}\par\nopagebreak\vspace{4pt}\nopagebreak%
 }
 
 \begin{document}
-\enlargethispage{2\baselineskip}
 
 % --- HEADER ---
 \begin{center}
@@ -62,7 +62,7 @@
 \begin{minipage}[t]{0.75\linewidth}
   \raggedright\fontsize{9pt}{11pt}\selectfont
   <BLOCK> for val in skill.values </BLOCK><< val.name >><BLOCK> if not loop.last </BLOCK>, <BLOCK> endif </BLOCK><BLOCK> endfor </BLOCK>
-\end{minipage}\\[2pt]
+\end{minipage}\par\vspace{4pt}
 <BLOCK> endfor </BLOCK>
 <BLOCK> endif </BLOCK>
 
@@ -84,7 +84,7 @@
     \item {\fontsize{8.5pt}{11pt}\selectfont << pt >>}
     <BLOCK> endfor </BLOCK>
   \end{itemize}
-\end{minipage}\\[3pt]
+\end{minipage}\par\vspace{5pt}
 <BLOCK> endfor </BLOCK>
 <BLOCK> endif </BLOCK>
 
@@ -108,7 +108,7 @@
     \item {\fontsize{8.5pt}{11pt}\selectfont << pt >>}
     <BLOCK> endfor </BLOCK>
   \end{itemize}
-\end{minipage}\\[3pt]
+\end{minipage}\par\vspace{5pt}
 <BLOCK> endfor </BLOCK>
 <BLOCK> endif </BLOCK>
 
@@ -126,7 +126,7 @@
   \raggedright\fontsize{9.5pt}{12pt}\selectfont\textbf{<< edu.degree >>}\\[0.5pt]
   {\fontsize{8.5pt}{11pt}\selectfont << edu.institution >><BLOCK> if edu.location </BLOCK>, << edu.location >><BLOCK> endif </BLOCK>}
   <BLOCK> if edu.grade </BLOCK>{\fontsize{8.5pt}{10.5pt}\selectfont \textbar{} Grade: << edu.grade >>}<BLOCK> endif </BLOCK>
-\end{minipage}\\[2.5pt]
+\end{minipage}\par\vspace{4pt}
 <BLOCK> endfor </BLOCK>
 <BLOCK> endif </BLOCK>
 
@@ -143,7 +143,7 @@
 \begin{minipage}[t]{0.79\linewidth}
   \raggedright\fontsize{8.5pt}{11pt}\selectfont\textbf{<< cert.name >>}
   <BLOCK> if cert.link </BLOCK>\href{<< cert.link >>}{\textcolor{cvblue}{ [Link]}}<BLOCK> endif </BLOCK>
-\end{minipage}\\[2pt]
+\end{minipage}\par\vspace{4pt}
 <BLOCK> endfor </BLOCK>
 <BLOCK> endif </BLOCK>
 
@@ -159,7 +159,7 @@
 \hspace{7pt}%
 \begin{minipage}[t]{0.79\linewidth}
   \raggedright\fontsize{8.5pt}{11pt}\selectfont << ach.description >>
-\end{minipage}\\[2pt]
+\end{minipage}\par\vspace{4pt}
 <BLOCK> endfor </BLOCK>
 <BLOCK> endif </BLOCK>
 

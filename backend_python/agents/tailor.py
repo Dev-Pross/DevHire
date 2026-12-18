@@ -27,7 +27,7 @@ import pymupdf as fitz
 import requests                       # PyMuPDF / HTTP
 from agents.llm_gateway import gemini_gateway, GatewayError
 from agents.resume_grounding import (
-    ground_format, weakest_bullet, length_plan, years_of_experience, years_in_resume, RECENT_JOBS,
+    ground_format, is_result, bullet_value, newest_first, length_plan, years_of_experience, years_in_resume, RECENT_JOBS,
 )
 from pydantic import BaseModel, Field, ConfigDict
 from jinja2 import Environment, FileSystemLoader
@@ -73,8 +73,8 @@ TEMPLATE_BUDGETS = {
         "min_font_pt": 9,
     },
     2: {
-        "max_total_bullets": 10,
-        "max_per_entry": 2,
+        "max_total_bullets": 14,
+        "max_per_entry": 3,
         "min_per_entry": 2,
         "max_summary_chars": 250,
         "min_words_per_bullet": 11,
@@ -747,30 +747,44 @@ def _render_tex(static_profile, tj, template: int = 0) -> str:
                 f.write(rendered)
         except Exception as e:
             log.debug("TAILOR_DEBUG render dump skipped: %s", e)
-    return rendered
+    # LaTeX stops on a list with nothing in it, e.g. a job whose bullets were all dropped
+    return re.sub(r"\\begin\{itemize\}(\[[^\]]*\])?\s*(\\small)?\s*\\end\{itemize\}", "", rendered)
 
 
-def _trim_one(tj) -> bool:
-    """Remove the least valuable content to save height. Returns False when nothing is left to trim.
+def _trim_one(tj, jd: str = "", keep_results: bool = False):
+    """Remove the one bullet a reader would miss least, wherever it is.
 
-    Entries are in order of relevance, so it works from the end: projects before jobs, entries
-    with 3+ bullets before those with 2, and bullets without a headline result before the rest.
-    Whole projects go only after that, and jobs never do.
+    Results are only touched once nothing else is left, and never with keep_results. Entries with
+    more bullets give way first, so the resume stays balanced, and recent jobs give way last.
+    Returns (entry, index, text), True if a whole project had to go, or None if there is nothing left to trim.
     """
-    for keep in (2, 1):
-        for entry in [*reversed(tj.projects or []), *reversed(tj.experience or [])]:
-            i = weakest_bullet(entry.points) if len(entry.points) > keep else None
-            if i is not None:
-                entry.points = entry.points[:i] + entry.points[i + 1:]
-                return True
-    if tj.projects and len(tj.projects) + len(tj.experience or []) > 1:
-        tj.projects = tj.projects[:-1]
+    projects, jobs = tj.projects or [], tj.experience or []
+    recent = {id(e) for e in newest_first(jobs)[:RECENT_JOBS]}
+
+    def cheapest(allow_results: bool, floor: int):
+        choices = []
+        for place, e in enumerate([*jobs, *projects]):
+            for i, text in enumerate(e.points):
+                if len(e.points) > max(floor, 2 if id(e) in recent and not allow_results else 1) and (allow_results or not is_result(text)):
+                    cost = bullet_value(text, jd) + 2 * (len(e.points) <= 2) + (id(e) in recent)
+                    choices.append((cost, -place, -i, e))
+        if not choices:
+            return None
+        _, _, i, e = min(choices, key=lambda c: c[:3])
+        text = e.points[-i]
+        e.points = e.points[:-i] + e.points[-i + 1:] if i else e.points[1:]
+        return e, -i, text
+
+    cut = cheapest(False, 1)
+    if cut or keep_results:
+        return cut
+    cut = cheapest(True, 2)
+    if cut:
+        return cut
+    if projects and len(projects) + len(jobs) > 1:
+        tj.projects = projects[:-1]
         return True
-    for entry in reversed(tj.experience or []):
-        if len(entry.points) > 1:
-            entry.points = entry.points[:-1]
-            return True
-    return False
+    return cheapest(True, 1)
 
 
 def _tighten_latex(tex: str, tier: int, template: int) -> str:
@@ -1058,14 +1072,17 @@ def sanitize_tailored_job(static_profile, tj):
 MIN_LAST_PAGE_FILL = 1 / 3   # a second page with less on it than this looks unfinished
 
 
-def render_resume(static_profile, tj, template: int = 0) -> bytes | None:
+def render_resume(static_profile, tj, template: int = 0, jd: str = "") -> bytes | None:
     """Render, compile and fit the resume to the length the candidate's experience calls for.
 
     Under 5 years: one page. From 5 years: a second page only if it is at least a third full,
-    otherwise the content is trimmed back to one. Two-page resumes are never squeezed. On one
+    otherwise up to a fifth of the bullets are trimmed to get back to one. Two-page resumes are never squeezed. On one
     page the order is: normal layout, slightly tighter bullets, fewer bullets, and only as a
-    last resort tighter sections and a smaller font.
+    last resort tighter sections and a smaller font. The least valuable bullet always goes first,
+    and where two pages are allowed no result is ever dropped to save one.
     """
+    # Without the JD itself, the role and skills chosen for it say what matters
+    jd = jd or " ".join([tj.role or "", *(v.name for c in tj.skills for v in c.values)])
     sanitize_tailored_job(static_profile, tj)
     budget = TEMPLATE_BUDGETS.get(template, TEMPLATE_BUDGETS[0])
     max_pages = length_plan(years_of_experience(tj.experience), budget["max_per_entry"], budget["max_total_bullets"])["pages"]
@@ -1085,8 +1102,8 @@ def render_resume(static_profile, tj, template: int = 0) -> bytes | None:
             log.warning("Page-count check failed (%s); accepting compiled PDF as-is", e)
             return pdf, pages, 0, 1.0
 
-    def fit(pages: int, pdf: bytes, spilled: int, squeeze: bool) -> tuple[bytes, int]:
-        """Trim until nothing spills past `pages`. Keeps the last good PDF if the compiler fails."""
+    def fit(pages: int, pdf: bytes, spilled: int, squeeze: bool, max_cuts: int | None = None) -> tuple[bytes, int]:
+        """Trim until nothing spills past `pages`, or max_cuts is used up. Keeps the last good PDF if the compiler fails."""
         def retry(tier: int) -> None:
             nonlocal pdf, spilled
             for _ in range(2):
@@ -1095,6 +1112,7 @@ def render_resume(static_profile, tj, template: int = 0) -> bytes | None:
                     pdf, spilled = new, over
                     return
 
+        cut = []
         if spilled:
             retry(1)
         for round_no in range(1, 8):
@@ -1102,10 +1120,28 @@ def render_resume(static_profile, tj, template: int = 0) -> bytes | None:
                 break
             # A bullet is about two lines. Compiling is slow, so trim in proportion to the overflow,
             # and by more each round in case that estimate was low.
-            if not any([_trim_one(tj) for _ in range(min(4, max(round_no, spilled // 5)))]):
+            # With a limit on cuts, go one at a time so that nothing is lost needlessly.
+            cuts = min(4, max(round_no, spilled // 5))
+            if max_cuts is not None:
+                cuts = 1 if round_no <= max_cuts else 0
+            removed = [c for c in (_trim_one(tj, jd, keep_results=max_cuts is not None) for _ in range(cuts)) if c]
+            if not removed:
                 break
+            cut += removed
             log.info("Resume overflowed by about %d lines; trimmed the weakest bullets", spilled)
             retry(1)
+        # Several went at once, so there may be room again: give the best of them their place back.
+        if not spilled and len(cut) > 1:
+            back = sorted((c for c in cut if c is not True and (c[0] in tj.projects or c[0] in tj.experience)),
+                          key=lambda c: -bullet_value(c[2], jd))
+            for entry, i, text in back[:3]:
+                before = entry.points
+                entry.points = [*before[:i], text, *before[i:]]
+                new, _count, over, _fill = attempt(1, pages)
+                if new and not over:
+                    pdf = new
+                else:
+                    entry.points = before
         for tier in (2, 3) if squeeze else ():
             if spilled:
                 retry(tier)
@@ -1123,7 +1159,9 @@ def render_resume(static_profile, tj, template: int = 0) -> bytes | None:
     if count == 2 and fill < MIN_LAST_PAGE_FILL:
         full = [(e, list(e.points)) for e in [*tj.projects, *tj.experience]]
         projects = list(tj.projects)
-        one_page, over = fit(1, pdf, spilled, squeeze=False)
+        # Saving a page is worth a few bullets, not the substance of a long career.
+        max_cuts = max(2, sum(len(points) for _, points in full) // 5)
+        one_page, over = fit(1, pdf, spilled, squeeze=False, max_cuts=max_cuts)
         if not over:
             return one_page
         tj.projects = projects  # doesn't fit one page readably, so keep everything on two
@@ -1309,7 +1347,7 @@ def process_batch(
                     pdf = None
                 else:
                     # Render, compile and fit to the page length this candidate's experience allows.
-                    pdf = render_resume(gemini_ans.static_profile, tj, t_val)
+                    pdf = render_resume(gemini_ans.static_profile, tj, t_val, job.get("job_description") or "")
                 if not pdf:
                     if original_pdf:
                         pdf = original_pdf

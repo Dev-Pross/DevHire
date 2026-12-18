@@ -108,6 +108,7 @@ const Apply: React.FC = () => {
   const [phase, setPhase] = useState("Preparing");
   const [results, setResults] = useState<any>(null);
   const [error, setError] = useState<string | null>(null);
+  const [needsReconnect, setNeedsReconnect] = useState(false);
   const [url, setUrl] = useState("");
   const [userId, setUserId] = useState("");
   const [password, setPassword] = useState("");
@@ -452,6 +453,7 @@ const Apply: React.FC = () => {
             manager.destroy();
             await finalizeApplyProgress();
             sessionStorage.removeItem("apply_active");
+            setNeedsReconnect(!!evData.reconnect_linkedin);
             setError(evData.error || evData.message || "Application process failed");
             pushLog(evData.message || evData.error || "Process interrupted", "error");
             toast.error(evData.error || evData.message || "Something went wrong");
@@ -636,6 +638,14 @@ const Apply: React.FC = () => {
           <div className="surface-card p-6 border border-red-500/30 text-center max-w-md mx-auto">
             <p className="text-red-400 font-medium mb-2">Something went wrong</p>
             <p className="text-gray-400 text-sm">{error}</p>
+            {needsReconnect && (
+              <button
+                onClick={() => router.push("/Jobs/profile")}
+                className="mt-4 mr-2 px-4 py-2 bg-sky-500/10 border border-sky-500/30 text-sky-400 rounded-lg text-sm hover:bg-sky-500/20 transition"
+              >
+                Reconnect LinkedIn
+              </button>
+            )}
             <button
               onClick={() => {
                 sseRef.current?.destroy();
@@ -644,6 +654,7 @@ const Apply: React.FC = () => {
                 void clearApplyResults();
                 hasStarted.current = false;
                 setError(null);
+                setNeedsReconnect(false);
                 setResults(null);
                 setActivityLog([]);
                 setProgress(0);

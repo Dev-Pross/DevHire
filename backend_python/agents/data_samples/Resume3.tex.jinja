@@ -17,7 +17,7 @@
 % Section macro: black indicator bar on EVERY section with regular weight title
 \newcommand{\cvsection}[1]{%
   \vspace{15pt}%
-  \noindent{\rule[0.2ex]{1.3cm}{2.6pt}\hspace{0.35cm}\large #1}\par\vspace{6pt}%
+  \noindent{\rule[0.2ex]{1.3cm}{2.6pt}\hspace{0.35cm}\large #1}\par\nopagebreak\vspace{6pt}\nopagebreak%
 }
 
 % Skill Row matching HTML preview (3.8cm category width + ragged2e + hyphenpenalty=10000 prevents text collisions)

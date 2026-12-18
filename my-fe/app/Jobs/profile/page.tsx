@@ -1,12 +1,13 @@
 "use client";
 import Image from "next/image";
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import getLoginUser from "../../utiles/getUserData";
 import Navbar from "../../Components/Navbar";
 import { supabase } from "../../utiles/supabaseClient";
 import toast from "react-hot-toast";
 import { API_URL } from "../../utiles/api";
 import { ApplicationPreferencesForm } from "./ApplicationPreferencesForm";
+import ConnectingScreen from "../../Components/ConnectingScreen";
 
 const ProfilePage = () => {
   const [data, setDbData] = useState<any | null>(null);
@@ -14,6 +15,9 @@ const ProfilePage = () => {
   const [workflowHistory, setWorkflowHistory] = useState<any[]>([]);
   const [showDisconnectModal, setShowDisconnectModal] = useState<boolean>(false);
   const [activeTab, setActiveTab] = useState<"profile" | "preferences">("profile");
+  const [connectStep, setConnectStep] = useState<0 | 1 | null>(null);
+  const [connectError, setConnectError] = useState<string | null>(null);
+  const connectAbort = useRef<AbortController | null>(null);
 
   useEffect(() => {
     if (typeof window !== "undefined") {
@@ -29,25 +33,30 @@ const ProfilePage = () => {
     if (isChecked) {
       if (!data?.id && !data?.email) return;
       const userIdStr = data?.id;
-      const loadToast = toast.loading("Generating connection token...");
+      // Stays on screen until the connect page has loaded: the wait can be long when servers wake up
+      setConnectError(null);
+      setConnectStep(0);
+      connectAbort.current = new AbortController();
       try {
         const response = await fetch(`${API_URL}/api/linkedin/connect-token`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ user_id: userIdStr })
+          body: JSON.stringify({ user_id: userIdStr }),
+          signal: connectAbort.current.signal,
         });
         const result = await response.json();
         if (response.ok) {
-          toast.success("Token generated! Redirecting...", { id: loadToast });
+          setConnectStep(1);
           window.location.href = `/connect?token=${result.token}&stream_url=${encodeURIComponent(result.stream_server_url)}`;
         } else if (response.status === 409) {
           const remaining = result.remaining_seconds || 60;
-          toast.error(`Another session is running. Wait ${remaining}s or try again later.`, { id: loadToast });
+          setConnectError(`A connection is already open for your account. Close it, or try again in ${remaining} seconds.`);
         } else {
-          toast.error(result.detail || "Failed to generate token", { id: loadToast });
+          setConnectError(result.detail || "We couldn't start the connection. Please try again.");
         }
       } catch (err: any) {
-        toast.error("Failed to connect: " + err.message, { id: loadToast });
+        if (err?.name === "AbortError") return;
+        setConnectError("We couldn't reach the server. Check your internet connection and try again.");
       }
     } else {
       setShowDisconnectModal(true);
@@ -415,6 +424,21 @@ const ProfilePage = () => {
       </div>
 
       {/* Custom Disconnect Confirmation Modal */}
+      {connectStep !== null && (
+        <ConnectingScreen
+          step={connectStep}
+          error={connectError}
+          onCancel={() => {
+            connectAbort.current?.abort();
+            setConnectStep(null);
+          }}
+          onClose={() => {
+            setConnectStep(null);
+            setConnectError(null);
+          }}
+        />
+      )}
+
       {showDisconnectModal && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/70 backdrop-blur-sm">
           <div className="surface-card border border-white/[0.08] max-w-md w-full p-6 md:p-8 space-y-6 shadow-2xl rounded-2xl transform transition-all">

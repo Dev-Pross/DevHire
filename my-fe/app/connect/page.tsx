@@ -2,6 +2,7 @@
 import { useEffect, useRef, useState, MouseEvent, WheelEvent, KeyboardEvent, TouchEvent } from 'react'
 import { useRouter } from 'next/navigation'
 import toast from 'react-hot-toast'
+import ConnectingScreen from '../Components/ConnectingScreen'
 
 const MAX_RECONNECT_ATTEMPTS = 5;
 const RECONNECT_DELAY_MS = 2000;
@@ -22,6 +23,9 @@ export default function StreamViewer() {
 
     // Mobile keyboard input capturing
     const inputRef = useRef<HTMLInputElement | null>(null);
+    const [hasFrame, setHasFrame] = useState<boolean>(false);
+    const hasFrameRef = useRef<boolean>(false);
+    const pixelRatio = typeof window !== 'undefined' ? Math.min(window.devicePixelRatio || 1, 3) : 1;
     const [inputValue, setInputValue] = useState<string>(" ");
 
     // Touch gesture tracking
@@ -92,17 +96,17 @@ export default function StreamViewer() {
                         const canvas = canvasRef.current;
                         if (!canvas || !dimensions) return;
 
-                        // Keep canvas buffer at the physical high-DPR image size.
-                        // CSS max-w-full will visually scale it down to the logical screen size,
-                        // giving us crystal-clear retina/high-DPI sharpness.
-                        if (canvas.width !== img.width || canvas.height !== img.height) {
-                            canvas.width = img.width;
-                            canvas.height = img.height;
-                        }
-
+                        // The buffer stays at the screen's physical size. Moving frames come at CSS-pixel
+                        // size and are stretched to fill it; the sharp frame sent once the page is still
+                        // fills it exactly. Its on-screen size is set in CSS, so it never jumps.
                         const ctx = canvas.getContext('2d')
                         if (ctx) {
-                            ctx.drawImage(img, 0, 0, img.width, img.height)
+                            ctx.imageSmoothingQuality = 'high'
+                            ctx.drawImage(img, 0, 0, canvas.width, canvas.height)
+                        }
+                        if (!hasFrameRef.current) {
+                            hasFrameRef.current = true
+                            setHasFrame(true)
                         }
                     }
 
@@ -362,6 +366,14 @@ export default function StreamViewer() {
         );
     }
 
+    if (dimensions && status === 'connecting') {
+        return (
+            <div className="w-screen h-screen bg-[#F3F2EF]">
+                <ConnectingScreen step={1} onCancel={() => router.push("/Jobs/profile")} />
+            </div>
+        )
+    }
+
     if (!dimensions || status === 'success' || status === 'error' || status === 'disconnected' || status === 'connecting') {
         return <div className="w-screen h-screen bg-[#F3F2EF]" />
     }
@@ -383,11 +395,15 @@ export default function StreamViewer() {
             />
 
 
+            {/* The browser is connected, but LinkedIn hasn't drawn its first picture yet */}
+            {!hasFrame && <ConnectingScreen step={2} onCancel={() => router.push("/Jobs/profile")} />}
+
             {/* Canvas representing remote browser viewport */}
             <canvas
                 ref={canvasRef}
-                width={dimensions!.width}
-                height={dimensions!.height}
+                width={Math.round(dimensions!.width * pixelRatio)}
+                height={Math.round(dimensions!.height * pixelRatio)}
+                style={{ width: dimensions!.width, height: dimensions!.height }}
                 onMouseDown={handleMouseDown}
                 onWheel={handleWheel}
                 onKeyDown={handleCanvasKeyDown}

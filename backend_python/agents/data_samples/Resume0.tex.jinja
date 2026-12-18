@@ -89,6 +89,7 @@
 \section{Professional Summary}
 <<job.professional_summary>>
 %-----------TECHNICAL SKILLS (Fixed & Complete)-----------
+<BLOCK> if job.skills </BLOCK>
 \section{Technical Skills}
  \begin{itemize}[leftmargin=0.15in, label={}]
     \small{\item{
@@ -97,6 +98,7 @@
      <BLOCK> endfor </BLOCK>
     }}
  \end{itemize}
+<BLOCK> endif </BLOCK>
 
 
 %-----------PROFESSIONAL EXPERIENCE-----------
@@ -107,11 +109,13 @@
     \resumeSubheading
       {<<experience.title>>}{<<experience.location>>}
       {<<experience.company>>}{<<experience.date>>}
+<BLOCK> if experience.points </BLOCK>
       \resumeItemListStart
         <BLOCK> for point in experience.points </BLOCK>
             \resumeItem{<<point>>}
         <BLOCK> endfor </BLOCK>
       \resumeItemListEnd
+<BLOCK> endif </BLOCK>
       <BLOCK> endfor </BLOCK>
     \resumeSubHeadingListEnd
 <BLOCK> endif </BLOCK>
@@ -124,11 +128,13 @@
     \resumeProjectHeading
     {\textbf{<<project.name>>}}
     {<BLOCK> if project.href </BLOCK>\href{<<project.href>>}{<<project.href_name>>}<BLOCK> endif </BLOCK>}
+<BLOCK> if project.points </BLOCK>
     \resumeItemListStart
     <BLOCK> for point in project.points </BLOCK>
         \resumeItem{<<point>>}
     <BLOCK> endfor </BLOCK>
     \resumeItemListEnd
+<BLOCK> endif </BLOCK>
     <BLOCK> endfor </BLOCK>
 \resumeSubHeadingListEnd
 <BLOCK> endif </BLOCK>
@@ -147,6 +153,7 @@
 <BLOCK> endif </BLOCK>
 
 %-----------EDUCATION-----------
+<BLOCK> if static_profile.education </BLOCK>
 \section{Education}
   \resumeSubHeadingListStart
     <BLOCK> for edu in static_profile.education </BLOCK>
@@ -155,13 +162,16 @@
       {<<edu.degree>>}{<<edu.date>>}
     <BLOCK> endfor </BLOCK>
   \resumeSubHeadingListEnd
+<BLOCK> endif </BLOCK>
 
 %-----------CERTIFICATIONS-----------
+<BLOCK> if static_profile.certifications </BLOCK>
 \section{Certifications}
 \resumeSubHeadingListStart
     <BLOCK> for cert in static_profile.certifications </BLOCK>
     \resumeItem{\textbf{<<cert.name>>} <BLOCK> if cert.link </BLOCK> -- \href{<< cert.link >>}{{[Verify Badge]}} <BLOCK> endif </BLOCK>}
     <BLOCK> endfor </BLOCK>
 \resumeSubHeadingListEnd
+<BLOCK> endif </BLOCK>
 
 \end{document}
